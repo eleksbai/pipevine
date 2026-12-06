@@ -1,0 +1,12 @@
+# 构建产物
+/pipevine
+/build/
+dist/
+*.exe
+*.test
+*.out
+
+# 运行时数据
+/data/
+*.log
+.env
