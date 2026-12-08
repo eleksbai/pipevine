@@ -26,6 +26,7 @@ import (
 	"github.com/eleksbai/pipevine/internal/config"
 	"github.com/eleksbai/pipevine/internal/fetch"
 	"github.com/eleksbai/pipevine/internal/httpx"
+	"github.com/eleksbai/pipevine/internal/stats"
 	"github.com/eleksbai/pipevine/internal/upstream"
 )
 
@@ -35,19 +36,20 @@ type Handler struct {
 	alias *cache.Alias
 	pool  *upstream.Pool
 	dl    *fetch.Downloader
+	tr    *stats.Tracker
 	ttl   time.Duration
 	slow  int64 // 访问日志的慢阈值：命中超过它才多打一行 REQ
 	log   *slog.Logger
 }
 
 // New 创建 apt 挂载点处理器。
-func New(m *config.Mount, a *cache.Alias, pool *upstream.Pool, dl *fetch.Downloader, ttl time.Duration, slowBytes int64, log *slog.Logger) *Handler {
-	return &Handler{mount: m, alias: a, pool: pool, dl: dl, ttl: ttl, slow: slowBytes, log: log}
+func New(m *config.Mount, a *cache.Alias, pool *upstream.Pool, dl *fetch.Downloader, tr *stats.Tracker, ttl time.Duration, slowBytes int64, log *slog.Logger) *Handler {
+	return &Handler{mount: m, alias: a, pool: pool, dl: dl, tr: tr, ttl: ttl, slow: slowBytes, log: log}
 }
 
 // ServeHTTP 实现 http.Handler。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	a := httpx.Begin(h.log, w, r, h.slow, httpx.SourceClient)
+	a := httpx.Begin(h.log, w, r, h.slow, httpx.SourceClient, h.tr, h.mount.Path)
 	defer a.End()
 	w = a.Writer()
 
@@ -68,6 +70,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusBadRequest, "非法路径: %v", err)
 		return
 	}
+	a.Key(rel)
 
 	mutable := !immutable(rel)
 
@@ -106,6 +109,11 @@ func (h *Handler) revalidate(w http.ResponseWriter, r *http.Request, rel string,
 	d, err := h.dl.Fetch(r.Context(), h.alias, fetch.Request{
 		Key:     rel,
 		Mutable: true,
+		Mount:   h.mount.Path,
+		Client:  a.Client(),
+		Agent:   a.Agent(),
+		URI:     a.RequestURI(),
+		Label:   rel,
 		Source: func(ctx context.Context) (*http.Response, string, error) {
 			res, ferr := h.pool.Do(ctx, http.MethodGet, hdr, func(base *url.URL) (string, error) {
 				return upstream.Join(base, rel), nil
@@ -159,6 +167,9 @@ func (h *Handler) revalidate(w http.ResponseWriter, r *http.Request, rel string,
 	a.SetSource(d.Meta().Upstream)
 	a.UpstreamResponse(http.StatusOK)
 	w.Header().Set("X-Pipevine-Cache", "miss")
+	if length := d.ContentLength(); length >= 0 {
+		a.Total(length)
+	}
 	h.sendDownload(w, d)
 	a.UpstreamBytes(d.Meta().Size)
 }
@@ -174,6 +185,11 @@ func (h *Handler) miss(w http.ResponseWriter, r *http.Request, rel string, mutab
 	d, err := h.dl.Fetch(r.Context(), h.alias, fetch.Request{
 		Key:     rel,
 		Mutable: mutable,
+		Mount:   h.mount.Path,
+		Client:  a.Client(),
+		Agent:   a.Agent(),
+		URI:     a.RequestURI(),
+		Label:   rel,
 		Source: func(ctx context.Context) (*http.Response, string, error) {
 			res, ferr := h.pool.Do(ctx, http.MethodGet, nil, func(base *url.URL) (string, error) {
 				return upstream.Join(base, rel), nil
@@ -200,6 +216,9 @@ func (h *Handler) miss(w http.ResponseWriter, r *http.Request, rel string, mutab
 	a.SetSource(d.Meta().Upstream)
 	a.UpstreamResponse(http.StatusOK)
 	w.Header().Set("X-Pipevine-Cache", "miss")
+	if length := d.ContentLength(); length >= 0 {
+		a.Total(length)
+	}
 	h.sendDownload(w, d)
 	a.UpstreamBytes(d.Meta().Size)
 }
@@ -271,6 +290,9 @@ func (h *Handler) passthrough(w http.ResponseWriter, r *http.Request, rel string
 	defer resp.Body.Close()
 	a.SetSource(res.Upstream)
 	a.UpstreamResponse(resp.StatusCode)
+	if resp.ContentLength >= 0 {
+		a.Total(resp.ContentLength)
+	}
 
 	for _, name := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
 		if v := resp.Header.Get(name); v != "" {

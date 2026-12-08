@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/eleksbai/pipevine/internal/stats"
 )
 
 // Access 记录一次访问，按 docs/logging.md 的字段化格式输出。
@@ -45,6 +47,14 @@ type Access struct {
 	start time.Time
 	slow  int64 // 慢阈值（字节）：超过才为 hit 多打一行 REQ
 
+	// 监控页使用的字段：tracker 为 nil（浏览器请求）时不登记任务。
+	tracker *stats.Tracker
+	mount   string
+	key     string
+	task    int64
+	agent   string
+	reqURI  string
+
 	src   string // 来源：client（协议前缀）或 browser（其余）
 	label string // 对象标识，如 six@1.16.0 / six@*
 	state string // hit / miss / stale / bypass
@@ -74,16 +84,24 @@ const (
 // src 是日志来源（SourceClient / SourceBrowser），由调用方按路径首段判定；
 // browser 进来就打一行，End 不再补 END。
 // slowBytes 是慢阈值，0 表示不区分快慢（命中一律单行）。
-func Begin(log *slog.Logger, w http.ResponseWriter, r *http.Request, slowBytes int64, src string) *Access {
+// tracker 与 mount 只在协议处理器（pip / apt）里传入；浏览器请求传 nil 与空串。
+func Begin(log *slog.Logger, w http.ResponseWriter, r *http.Request, slowBytes int64, src string, tracker *stats.Tracker, mount string) *Access {
 	a := &Access{
-		log:   log,
-		rec:   NewRecorder(w),
-		ip:    clientIP(r.RemoteAddr),
-		uri:   shortURI(r.URL.RequestURI()),
-		start: time.Now(),
-		slow:  slowBytes,
-		head:  r.Method == http.MethodHead,
-		src:   src,
+		log:     log,
+		rec:     NewRecorder(w),
+		ip:      clientIP(r.RemoteAddr),
+		uri:     shortURI(r.URL.RequestURI()),
+		reqURI:  r.URL.RequestURI(),
+		start:   time.Now(),
+		slow:    slowBytes,
+		head:    r.Method == http.MethodHead,
+		src:     src,
+		tracker: tracker,
+		mount:   mount,
+		agent:   r.UserAgent(),
+	}
+	if src == SourceClient && tracker != nil {
+		a.task = tracker.BeginClient(mount, a.ip, a.agent, a.reqURI, a.rec)
 	}
 	if src == SourceBrowser {
 		a.log.Info(fmt.Sprintf("%s %s REQ - %s", a.src, a.ip, a.uri))
@@ -98,6 +116,36 @@ func (a *Access) Writer() http.ResponseWriter { return a.rec }
 func (a *Access) Label(s string) {
 	if s != "" {
 		a.label = s
+		if a.task != 0 {
+			a.tracker.SetLabel(a.task, a.label, a.key)
+		}
+	}
+}
+
+// Key 记录缓存键：监控页据此显示对象路径，并让上游下载任务与客户端任务使用同一个键。
+func (a *Access) Key(s string) {
+	if s == "" {
+		return
+	}
+	a.key = s
+	if a.task != 0 {
+		a.tracker.SetLabel(a.task, a.label, a.key)
+	}
+}
+
+// Client 返回对端 IP，用于把上游下载与客户端任务关联起来。
+func (a *Access) Client() string { return a.ip }
+
+// Agent 返回客户端 User-Agent。
+func (a *Access) Agent() string { return a.agent }
+
+// RequestURI 返回完整请求路径（监控页展示用，日志仍用压缩后的短路径）。
+func (a *Access) RequestURI() string { return a.reqURI }
+
+// Total 记录对象总长度，供监控页计算剩余时间；n < 0 表示未知。
+func (a *Access) Total(n int64) {
+	if a.task != 0 && n >= 0 {
+		a.tracker.SetTotal(a.task, n)
 	}
 }
 
@@ -105,6 +153,13 @@ func (a *Access) Label(s string) {
 func (a *Access) Hit(source string, size int64) {
 	a.SetSource(source)
 	a.state = "hit"
+	if a.task != 0 {
+		a.tracker.SetState(a.task, "hit")
+		a.tracker.Hit(a.mount)
+		if size > 0 {
+			a.tracker.SetTotal(a.task, size)
+		}
+	}
 	if a.reqSent || a.head || size <= 0 || size <= a.slow {
 		return
 	}
@@ -117,6 +172,9 @@ func (a *Access) Hit(source string, size int64) {
 func (a *Access) Bypass() {
 	if a.state == "" {
 		a.state = "bypass"
+		if a.task != 0 {
+			a.tracker.SetState(a.task, "bypass")
+		}
 	}
 }
 
@@ -133,6 +191,9 @@ func (a *Access) Upstream(hint string) {
 	}
 	if a.state == "" {
 		a.state = "miss"
+		if a.task != 0 {
+			a.tracker.SetState(a.task, "miss")
+		}
 	}
 	if !a.reqSent && a.state == "miss" {
 		a.reqSent = true
@@ -154,6 +215,9 @@ func (a *Access) UpstreamResponse(code int) {
 func (a *Access) UpstreamBytes(n int64) {
 	if n > 0 {
 		a.upBytes = n
+		if a.task != 0 {
+			a.tracker.UpstreamBytes(a.mount, n)
+		}
 	}
 }
 
@@ -199,6 +263,23 @@ func (a *Access) End() {
 	a.log.Info(fmt.Sprintf("%s %s END %s %s %s %d %s %s",
 		a.src, a.ip, a.labelOrDash(), a.uri, state,
 		a.rec.Status(), fmtSize(a.rec.Bytes()), fmtDur(now.Sub(a.start))))
+
+	a.finishStats(state)
+}
+
+// finishStats 把本次请求的最终状态写进进程内统计，并移除活跃任务。
+func (a *Access) finishStats(state string) {
+	if a.task == 0 {
+		return
+	}
+	a.tracker.SetState(a.task, state)
+	a.tracker.BytesServed(a.mount, a.rec.Bytes())
+	if state == "miss" || state == "stale" {
+		// stale 也尝试过回源，归到未命中，避免「命中和未命中加起来对不上请求数」。
+		a.tracker.Miss(a.mount)
+	}
+	a.tracker.EndWithState(a.task, state)
+	a.task = 0
 }
 
 // upstreamEndLine 拼源站收尾行：状态码 字节数 头耗时/总耗时，或 failed 原因 总耗时。

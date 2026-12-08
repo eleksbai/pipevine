@@ -1,29 +1,37 @@
 package httpx
 
-import "net/http"
+import (
+	"net/http"
+	"sync/atomic"
+)
 
-// Recorder 包一层 ResponseWriter，记录状态码与已发送字节数，供访问日志使用。
+// Recorder 包一层 ResponseWriter，记录状态码与已发送字节数，供访问日志与监控页使用。
 // 它把 Header/WriteHeader/Write/Flush 透传给底层，并实现 Unwrap，
 // 使 http.ResponseController（见 Flush）仍能拿到原始 writer。
+//
+// 状态码与字节数用原子变量：监控页会在另一个 goroutine 里读取正在传输的字节数，
+// 不能和 Write 抢同一把锁。
 type Recorder struct {
 	http.ResponseWriter
-	status int
-	bytes  int64
+	status atomic.Int32
+	bytes  atomic.Int64
 }
 
 // NewRecorder 包装 w；默认状态码 200（处理器可能不显式调用 WriteHeader）。
 func NewRecorder(w http.ResponseWriter) *Recorder {
-	return &Recorder{ResponseWriter: w, status: http.StatusOK}
+	r := &Recorder{ResponseWriter: w}
+	r.status.Store(http.StatusOK)
+	return r
 }
 
 func (r *Recorder) WriteHeader(code int) {
-	r.status = code
+	r.status.Store(int32(code))
 	r.ResponseWriter.WriteHeader(code)
 }
 
 func (r *Recorder) Write(p []byte) (int, error) {
 	n, err := r.ResponseWriter.Write(p)
-	r.bytes += int64(n)
+	r.bytes.Add(int64(n))
 	return n, err
 }
 
@@ -38,7 +46,7 @@ func (r *Recorder) Flush() {
 func (r *Recorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
 
 // Status 返回已发送的状态码。
-func (r *Recorder) Status() int { return r.status }
+func (r *Recorder) Status() int { return int(r.status.Load()) }
 
-// Bytes 返回已写给客户端的正文字节数。
-func (r *Recorder) Bytes() int64 { return r.bytes }
+// Bytes 返回已写给客户端的正文字节数；可并发读取。
+func (r *Recorder) Bytes() int64 { return r.bytes.Load() }

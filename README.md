@@ -6,7 +6,7 @@
 
 ## 状态
 
-已实现并端到端验证：**pip（M1）**、**apt（M4）**。npm / go / docker / 管理后台未开始。设计文档见 [docs/design.md](docs/design.md)。
+已实现并端到端验证：**pip（M1）**、**apt（M4）**、**只读监控后台（M6 部分）**。npm / go / docker / 路由写操作未开始。设计文档见 [docs/design.md](docs/design.md)。
 
 本文描述的是**当前代码**的行为。路由映射已拆到仓库根的 [`routes.json`](routes.json)（字段契约见 [docs/routing.md](docs/routing.md)）；pip 仍有一部分目标态未落地（四层缓存布局、索引页新鲜度跟随上游、`stale_on_error` 实际生效），见 [docs/index-url-simple.md](docs/index-url-simple.md)。
 
@@ -19,7 +19,7 @@ go build -o pipevine ./cmd/pipevine
 ./pipevine -config config.yaml
 ```
 
-启动后访问 `http://127.0.0.1:6181/` 可看到当前挂载点与对应的客户端配置。
+启动后访问 `http://127.0.0.1:6181/` 可看到当前挂载点与对应的客户端配置；访问 `http://127.0.0.1:6181/admin/` 进入只读监控后台。
 
 干跑校验配置（不监听、不落盘）：
 
@@ -83,6 +83,17 @@ docker build -t pipevine:latest .
 - 镜像只装 `ca-certificates`，没有 tzdata：容器内日志时间戳是 UTC，要北京时间就自己加 `TZ` 并装 `tzdata`。
 - 基础镜像写死在 Dockerfile 里（单阶段 `alpine:3.24`，容器里不含 go 工具链），不提供 `--build-arg`；拉不到 docker.io 时先从 mirror 拉再 `docker tag <mirror>/library/alpine:3.24 alpine:3.24`，或直接改那行 `FROM` 的前缀。
 
+## 监控后台
+
+监控后台与数据面同端口，挂在 `/admin/` 下，只读、无鉴权（沿用内网可信假设）；不新增端口映射，也不影响缓存主路径。
+
+- `GET /admin/`：页面展示各挂载点的缓存对象、占用与配额、对象命中次数、正在进行的客户端请求（客户端 IP / User-Agent / 在取什么资源 / 速率 / 剩余时间 / 开始时间）、正在进行的上游下载（挂载点 / 包 / 上游 / 速率 / 剩余时间 / 开始时间），以及最近完成的 20 个任务（含开始时间、完成时间、耗时与结果）。
+- `GET /admin/api/overview`：实时任务与挂载点汇总 JSON。
+- `GET /admin/api/catalog?mount=/pip/pypi/`：指定挂载点的缓存对象清单 JSON。
+- `GET /llms.txt` / `GET /capabilities.txt`：面向 AI 的项目说明与机器可读能力清单，按当前 `routes.json` 动态生成。
+
+口径要点：速率是页面轮询间隔内的瞬时值（首次为平均速率）；对象命中次数来自 `.pvmeta`，每 10 秒落盘一次，最多延迟约 10 秒；缓存清单扫描结果缓存 15 秒；挂载点占用按目录扫描（含 `.pvmeta`、`_maps`、`_tmp`，类似 `du`，10 秒缓存），不是增量账。UA、URI、缓存键、上游、目录等长字段在表格内单行省略，悬停显示完整内容。详见 [docs/monitoring.md](docs/monitoring.md)。
+
 ## 客户端接入
 
 ```bash
@@ -114,15 +125,17 @@ deb http://127.0.0.1:6181/apt/nvidia-cuda-2404/ /
 - 客户端中途断开后，后台仍把对象下载完并入缓存（下次直接命中）
 - pip 文件路径只允许命中索引页登记过的映射表，未登记一律 404，不信任客户端拼接的 URL（目标态：边界只卡回源不卡命中，文件清单不再落盘，见 [docs/cache.md](docs/cache.md)）
 - apt 的可变对象（InRelease / Release / Packages…）走 TTL + 条件请求（304 只刷新 TTL），`by-hash` 与 `.deb` 视为不可变长期缓存
-- 只读数据面，无鉴权（按设计仅限内网）
-- 访问日志（字段化，格式见 [docs/logging.md](docs/logging.md)）：`<来源> <对端> <事件> <包@版本> <路径> [<缓存状态>] [<状态码> <字节数> <耗时>]`。miss 记两行（`REQ` 进来就打、`END` 收尾），命中超过慢阈值（默认 400KB，由 `PIPEVINE_BANDWIDTH` 推导）也记两行，否则一行 `END`；HEAD 只有一行。索引页写 `six@*`，文件页写 `six@1.5.0`；来源按路径首段判定：`pip` / `apt` 协议前缀记 `client`，其余（落地页、重定向、404、管理接口）记 `browser`，`browser` 只在进入时打一行 `REQ`、没有 `END`；有回源才有成对的 `upstream` 行（耗时拆 `头/尾` 两段，失败写 `failed <原因>`）。终端下级别标签带颜色（`WARN` 黄、`ERROR` 红），输出重定向到文件或管道时自动关色；超长路径压成「前 32 字节`......`文件名」。
+- 只读数据面，无鉴权（按设计仅限内网）；监控页 `/admin/` 同样只读、无鉴权，除既有的 `POST /admin/routes/reload` 外没有写操作
+- 访问日志（字段化，格式见 [docs/logging.md](docs/logging.md)）：`<来源> <对端> <事件> <包@版本> <路径> [<缓存状态>] [<状态码> <字节数> <耗时>]`。miss 记两行（`REQ` 进来就打、`END` 收尾），命中超过慢阈值（默认 400KB，由 `PIPEVINE_BANDWIDTH` 推导）也记两行，否则一行 `END`；HEAD 只有一行。索引页写 `six@*`，文件页写 `six@1.5.0`；来源按路径首段判定：`pip` / `apt` 协议前缀记 `client`，其余（落地页、重定向、404）记 `browser`，`browser` 只在进入时打一行 `REQ`、没有 `END`；监控后台与 `/llms.txt` / `/capabilities.txt` 不写访问日志。有回源才有成对的 `upstream` 行（耗时拆 `头/尾` 两段，失败写 `failed <原因>`）。终端下级别标签带颜色（`WARN` 黄、`ERROR` 红），输出重定向到文件或管道时自动关色；超长路径压成「前 32 字节`......`文件名」。
 
 ## 目录
 
 ```
 cmd/pipevine/        进程入口（参数解析、优雅退出、-dump）
 internal/config/     配置加载与校验（config.yaml 运行参数 + routes.json 路由）
-internal/cache/      磁盘缓存：原子写入、元数据、配额淘汰
+internal/cache/      磁盘缓存：原子写入、元数据、配额淘汰、对象扫描
+internal/stats/      进程内活跃任务与命中计数（监控页数据源）
+internal/admin/      只读监控页、overview/catalog API、llms.txt / capabilities.txt
 internal/upstream/   有序主备上游、选择阶段回退、冷却窗口
 internal/fetch/      单飞下载 + 边下边发 + 磁盘扇出
 internal/pip/        PEP 503 索引重写、文件名映射表、文件缓存

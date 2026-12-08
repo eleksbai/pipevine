@@ -26,6 +26,7 @@ import (
 	"github.com/eleksbai/pipevine/internal/config"
 	"github.com/eleksbai/pipevine/internal/fetch"
 	"github.com/eleksbai/pipevine/internal/httpx"
+	"github.com/eleksbai/pipevine/internal/stats"
 	"github.com/eleksbai/pipevine/internal/upstream"
 )
 
@@ -36,19 +37,21 @@ type Handler struct {
 	pool  *upstream.Pool
 	dl    *fetch.Downloader
 	reg   *Registry
+	tr    *stats.Tracker
 	ttl   time.Duration
 	slow  int64 // 访问日志的慢阈值：命中超过它才多打一行 REQ
 	log   *slog.Logger
 }
 
 // New 创建 pip 挂载点处理器。
-func New(m *config.Mount, a *cache.Alias, pool *upstream.Pool, dl *fetch.Downloader, ttl time.Duration, slowBytes int64, log *slog.Logger) *Handler {
+func New(m *config.Mount, a *cache.Alias, pool *upstream.Pool, dl *fetch.Downloader, tr *stats.Tracker, ttl time.Duration, slowBytes int64, log *slog.Logger) *Handler {
 	return &Handler{
 		mount: m,
 		alias: a,
 		pool:  pool,
 		dl:    dl,
-		reg:   NewRegistry(a.Dir(), log),
+		reg:   NewRegistry(a, log),
+		tr:    tr,
 		ttl:   ttl,
 		slow:  slowBytes,
 		log:   log,
@@ -57,7 +60,7 @@ func New(m *config.Mount, a *cache.Alias, pool *upstream.Pool, dl *fetch.Downloa
 
 // ServeHTTP 实现 http.Handler。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	a := httpx.Begin(h.log, w, r, h.slow, httpx.SourceClient)
+	a := httpx.Begin(h.log, w, r, h.slow, httpx.SourceClient, h.tr, h.mount.Path)
 	defer a.End()
 	w = a.Writer()
 
@@ -83,6 +86,7 @@ func indexKey(rel string) string { return "_index/" + rel + "index.html" }
 
 func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string, a *httpx.Access) {
 	key := indexKey(rel)
+	a.Key(key)
 
 	f, meta, err := h.alias.Open(key)
 	if err != nil {
@@ -122,6 +126,11 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string,
 	d, err := h.dl.Fetch(r.Context(), h.alias, fetch.Request{
 		Key:     key,
 		Mutable: true,
+		Mount:   h.mount.Path,
+		Client:  a.Client(),
+		Agent:   a.Agent(),
+		URI:     a.RequestURI(),
+		Label:   Label(rel),
 		Source: func(ctx context.Context) (*http.Response, string, error) {
 			res, ferr := h.pool.Do(ctx, http.MethodGet, hdr, func(base *url.URL) (string, error) {
 				return upstream.Join(base, rel), nil
@@ -360,6 +369,7 @@ func (h *Handler) mapHref(raw string, doc *url.URL, basePath string) (newHref, u
 }
 
 func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, key string, a *httpx.Access) {
+	a.Key(key)
 	if err := cache.ValidKey(key); err != nil {
 		httpx.Error(w, http.StatusBadRequest, "非法路径: %v", err)
 		return
@@ -397,7 +407,12 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, key string, 
 
 	a.Upstream(upURL)
 	d, err := h.dl.Fetch(r.Context(), h.alias, fetch.Request{
-		Key: key,
+		Key:    key,
+		Mount:  h.mount.Path,
+		Client: a.Client(),
+		Agent:  a.Agent(),
+		URI:    a.RequestURI(),
+		Label:  Label(key),
 		Source: func(ctx context.Context) (*http.Response, string, error) {
 			resp, gerr := h.pool.GetURL(ctx, http.MethodGet, upURL, nil)
 			if gerr != nil {
@@ -423,6 +438,9 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, key string, 
 	a.UpstreamResponse(http.StatusOK)
 	w.Header().Set("X-Pipevine-Cache", "miss")
 	setFileHeaders(w, d.ContentType(), d.ContentLength())
+	if length := d.ContentLength(); length >= 0 {
+		a.Total(length)
+	}
 	if err := d.CopyTo(w, func() { httpx.Flush(w) }); err != nil {
 		h.log.Warn("file stream interrupted", "mount", h.mount.ID, "key", key, "err", err)
 	}

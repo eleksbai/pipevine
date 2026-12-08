@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/eleksbai/pipevine/internal/cache"
 )
 
 // mapDir 是映射表在别名缓存库中的子目录。
@@ -19,8 +21,9 @@ const mapDir = "_maps"
 // 这是 pip 文件路由的安全边界（设计文档 3.3）：只有出现在某个索引页里的文件名
 // 才能被下载，客户端拼接的路径一律 404，不回源。
 type Registry struct {
-	dir string
-	log *slog.Logger
+	dir   string
+	alias *cache.Alias
+	log   *slog.Logger
 
 	mu sync.RWMutex
 	// files: 缓存键（挂载点内相对路径）→ 上游绝对 URL（不含 #fragment）
@@ -33,8 +36,8 @@ type mapFile struct {
 }
 
 // NewRegistry 创建映射表，并从磁盘恢复历史索引登记过的文件。
-func NewRegistry(aliasDir string, log *slog.Logger) *Registry {
-	r := &Registry{dir: filepath.Join(aliasDir, mapDir), log: log, files: map[string]string{}}
+func NewRegistry(alias *cache.Alias, log *slog.Logger) *Registry {
+	r := &Registry{dir: filepath.Join(alias.Dir(), mapDir), alias: alias, log: log, files: map[string]string{}}
 	if err := r.load(); err != nil && log != nil {
 		log.Warn("restore pip filename map failed", "dir", r.dir, "err", err)
 	}
@@ -122,5 +125,16 @@ func (r *Registry) Save(indexKey string, entries map[string]string) error {
 	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	var oldSize int64
+	if info, statErr := os.Stat(dst); statErr == nil {
+		oldSize = info.Size()
+	}
+	if err := os.Rename(tmp, dst); err != nil {
+		return err
+	}
+	// _maps 不经过 cache.Commit，单独把体积记进挂载点用量，否则监控页的占用会漏算。
+	if r.alias != nil {
+		r.alias.AddUsed(int64(len(raw)) - oldSize)
+	}
+	return nil
 }

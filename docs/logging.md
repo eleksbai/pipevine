@@ -22,12 +22,13 @@
 
 源站只在 `upstream` 行的对端字段出现一次，`client` 行不再末尾括注——路径本身能看出是 pip 还是 apt，具体走了哪台上游看同一时刻的 `upstream` 行。
 
-`browser` 是浏览器、探活、管理接口这类不进缓存的访问（落地页、补斜杠重定向、未知挂载点 404、`/admin/routes/reload`）：进来就打一行 `REQ`，到路径字段结束，不打 `END`，也不带缓存状态与耗时：
+`browser` 是浏览器、探活这类不进缓存的访问（落地页、补斜杠重定向、未知挂载点 404）：进来就打一行 `REQ`，到路径字段结束，不打 `END`，也不带缓存状态与耗时：
 
 ```shell
 browser 127.0.0.1 REQ - /
-browser 127.0.0.1 REQ - /admin/routes/reload
 ```
+
+监控后台 `/admin/*` 与 `/llms.txt`、`/capabilities.txt` **不写访问日志**：页面每 2 秒轮询一次，照常记录会淹没包流量；后台自身的错误另有 WARN 日志。
 
 判定只看路径首段，与 `routes.json` 当前内容无关：`/pip/pypi`（缺末尾斜杠）首段是 `pip`，也算 `client`，不因它最后走重定向而变成 `browser`。
 
@@ -162,7 +163,7 @@ client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl mi
 | `internal/pip/handler.go` | 四个调用点：`serveIndex` / `serveFile` / `proxyHead` / `proxyHeadURL` |
 | `internal/pip/label.go` | 索引页产出补 `@*`（文件页已是 `name@version`） |
 | `internal/apt/handler.go` | 对齐同一套行格式 |
-| `internal/server/server.go` | `sourceOf`：按路径首段判定来源（`pip` / `apt` → `client`，其余 → `browser`），未见挂载点的响应走 `serveLocal` |
+| `internal/server/server.go` | `sourceOf`：按路径首段判定来源（`pip` / `apt` → `client`，其余 → `browser`），未见挂载点的响应走 `serveLocal`；`/admin/*` 与两份 AI 文档直接交给 admin handler，不走访问日志 |
 | `internal/config/config.go` | 解析 `PIPEVINE_BANDWIDTH`（默认 `200KB`），算出慢阈值 |
 
 以上已落地：格式与场景判定在 `internal/httpx/access.go`，带宽在 `internal/config/config.go` 解析（写错单位启动即报错），启动时打印生效值（`下行带宽 200KB/s 慢阈值 400KB`）；apt 已换到同一套行格式。

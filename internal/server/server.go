@@ -14,12 +14,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/eleksbai/pipevine/internal/admin"
 	"github.com/eleksbai/pipevine/internal/apt"
 	"github.com/eleksbai/pipevine/internal/cache"
 	"github.com/eleksbai/pipevine/internal/config"
 	"github.com/eleksbai/pipevine/internal/fetch"
 	"github.com/eleksbai/pipevine/internal/httpx"
 	"github.com/eleksbai/pipevine/internal/pip"
+	"github.com/eleksbai/pipevine/internal/stats"
 	"github.com/eleksbai/pipevine/internal/upstream"
 )
 
@@ -27,6 +29,7 @@ type route struct {
 	path    string
 	handler http.Handler
 	mount   *config.Mount
+	alias   *cache.Alias
 }
 
 // Server 持有数据面全部状态。
@@ -42,6 +45,10 @@ type Server struct {
 	routesPath string
 	reloadMu   sync.Mutex
 
+	tracker *stats.Tracker
+	admin   *admin.Handler
+	started time.Time
+
 	ctx    context.Context
 	cancel context.CancelFunc
 }
@@ -54,16 +61,20 @@ func New(cfg *config.Config, log *slog.Logger) (*Server, error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	tracker := stats.New()
 	s := &Server{
 		cfg:        cfg,
 		store:      store,
-		dl:         fetch.New(ctx, cfg.UpstreamIdleTimeout.Duration()),
 		log:        log,
 		slow:       cfg.SlowBytes(),
 		routesPath: cfg.RoutesPath,
+		tracker:    tracker,
+		started:    time.Now(),
 		ctx:        ctx,
 		cancel:     cancel,
 	}
+	s.dl = fetch.New(ctx, cfg.UpstreamIdleTimeout.Duration(), tracker)
+	s.admin = admin.New(s)
 	if err := s.applyMounts(cfg.Mounts); err != nil {
 		cancel()
 		return nil, err
@@ -113,6 +124,7 @@ func (s *Server) applyMounts(mounts []config.Mount) error {
 		}
 		alias.SetQuota(quota) // 热重载后按新配额淘汰
 		alias.StartTrimmer(5*time.Minute, s.ctx.Done())
+		alias.StartHitFlusher(10*time.Second, s.ctx.Done())
 
 		pool := upstream.New(m.Bases, upstream.Options{
 			HeaderTimeout:      s.cfg.UpstreamHeaderTimeout.Duration(),
@@ -124,14 +136,14 @@ func (s *Server) applyMounts(mounts []config.Mount) error {
 		var h http.Handler
 		switch m.Protocol {
 		case config.ProtocolPip:
-			h = pip.New(m, alias, pool, s.dl, m.MetadataTTL.Duration(), s.slow, s.log)
+			h = pip.New(m, alias, pool, s.dl, s.tracker, m.MetadataTTL.Duration(), s.slow, s.log)
 		case config.ProtocolApt:
-			h = apt.New(m, alias, pool, s.dl, m.MetadataTTL.Duration(), s.slow, s.log)
+			h = apt.New(m, alias, pool, s.dl, s.tracker, m.MetadataTTL.Duration(), s.slow, s.log)
 		default:
 			return fmt.Errorf("未知协议 %q", m.Protocol)
 		}
 
-		routes = append(routes, route{path: m.Path, handler: h, mount: m})
+		routes = append(routes, route{path: m.Path, handler: h, mount: m, alias: alias})
 		s.log.Info(fmt.Sprintf("mount %s %s (partition %s, %d upstream, %d MiB)",
 			m.Path, m.Protocol, m.ID, len(m.Bases), quota>>20))
 	}
@@ -142,20 +154,24 @@ func (s *Server) applyMounts(mounts []config.Mount) error {
 	return nil
 }
 
-// Close 取消后台下载与淘汰协程。
-func (s *Server) Close() { s.cancel() }
+// Close 取消后台下载与淘汰协程，并把尚未落盘的命中计数刷进 .pvmeta。
+func (s *Server) Close() {
+	s.cancel()
+	s.store.FlushHits()
+}
 
 // ServeHTTP 按挂载前缀分发。挂载点内请求的访问日志由各协议处理器输出。
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.EscapedPath()
-	if p == "" || p == "/" {
-		s.serveLocal(w, r, func(w http.ResponseWriter) { s.landing(w, r) })
+
+	// 监控后台与两份 AI 文档：不记访问日志，避免轮询淹没包流量日志。
+	if p == "/admin" || strings.HasPrefix(p, "/admin/") || p == "/llms.txt" || p == "/capabilities.txt" {
+		s.admin.ServeHTTP(w, r)
 		return
 	}
 
-	// 热重载入口：放在挂载点匹配之前，避免被任何前缀吞掉。
-	if p == "/admin/routes/reload" {
-		s.serveLocal(w, r, func(w http.ResponseWriter) { s.handleReload(w, r) })
+	if p == "" || p == "/" {
+		s.serveLocal(w, r, func(w http.ResponseWriter) { s.landing(w, r) })
 		return
 	}
 
@@ -184,25 +200,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleReload 处理 POST /admin/routes/reload。
-func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Allow", "POST")
-		httpx.Error(w, http.StatusMethodNotAllowed, "热重载只接受 POST")
-		return
-	}
-	if err := s.ReloadRoutes(); err != nil {
-		s.log.Warn("reload routes failed, keeping current table", "err", err)
-		httpx.Error(w, http.StatusBadRequest, "路由文件校验失败:\n%v", err)
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	fmt.Fprintf(w, "reloaded %d mounts\n", len(*s.routes.Load()))
-}
-
-// serveLocal 处理不涉及挂载点的响应（落地页、重定向、404、管理接口），同样记一行访问日志。
+// serveLocal 处理不涉及挂载点的响应（落地页、重定向、404），同样记一行访问日志。
 func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, fn func(http.ResponseWriter)) {
-	a := httpx.Begin(s.log, w, r, s.slow, sourceOf(r.URL.EscapedPath()))
+	a := httpx.Begin(s.log, w, r, s.slow, sourceOf(r.URL.EscapedPath()), nil, "")
 	defer a.End()
 	fn(a.Writer())
 }
@@ -251,6 +251,7 @@ func (s *Server) landing(w http.ResponseWriter, r *http.Request) {
 			html.EscapeString(strings.Join(ups, "<br>")), html.EscapeString(usage))
 	}
 	b.WriteString("</table>")
+	b.WriteString("<p><a href=\"/admin/\">监控后台</a> · <a href=\"/llms.txt\">llms.txt</a> · <a href=\"/capabilities.txt\">capabilities.txt</a></p>")
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write([]byte(b.String()))
@@ -258,3 +259,49 @@ func (s *Server) landing(w http.ResponseWriter, r *http.Request) {
 
 // Store 暴露缓存根（后续管理后台与诊断复用）。
 func (s *Server) Store() *cache.Store { return s.store }
+
+// Info 实现 admin.Source。
+func (s *Server) Info() admin.Info {
+	return admin.Info{
+		Listen:          s.cfg.Listen,
+		CacheDir:        s.store.Root(),
+		CacheTotalBytes: s.cfg.CacheTotalBytes,
+		Bandwidth:       s.cfg.Bandwidth,
+		StartedAt:       s.started,
+	}
+}
+
+// Mounts 实现 admin.Source：按当前路由快照给出挂载点与缓存区。
+func (s *Server) Mounts() []admin.Mount {
+	routes := *s.routes.Load()
+	mounts := make([]admin.Mount, 0, len(routes))
+	for _, rt := range routes {
+		m := rt.mount
+		bases := make([]string, 0, len(m.Bases))
+		for _, u := range m.Bases {
+			bases = append(bases, u.String())
+		}
+		am := admin.Mount{
+			Path:               m.Path,
+			Protocol:           m.Protocol,
+			ID:                 m.ID,
+			Bases:              bases,
+			MetadataTTL:        m.MetadataTTL.Duration(),
+			StaleOnError:       m.StaleOnError,
+			FallbackOnNotFound: m.FallbackOnNotFound,
+			Alias:              rt.alias,
+		}
+		if rt.alias != nil {
+			am.Dir = rt.alias.Dir()
+			am.QuotaBytes = rt.alias.Quota()
+		}
+		mounts = append(mounts, am)
+	}
+	return mounts
+}
+
+// Tracker 实现 admin.Source。
+func (s *Server) Tracker() *stats.Tracker { return s.tracker }
+
+// Log 实现 admin.Source。
+func (s *Server) Log() *slog.Logger { return s.log }

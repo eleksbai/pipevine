@@ -80,7 +80,7 @@ YAML 不适合机器写回（注释、缩进、块标量会丢），所以把映
 | `mount` | string | 是 | — | 以 `/` 开头和结尾，只允许一个结尾斜杠，字符集 `[A-Za-z0-9._/-]`，全局唯一；**同时是缓存库目录名**（`/pip/pypi/` → `<cache_dir>/pip/pypi/`），改 `mount` 等于换库。命名跟随上游是否按版本分仓：上游 URL 里含版本目录（NVIDIA `…/ubuntu2204/x86_64/`）时 `mount` 必须带同一个版本后缀（`/apt/nvidia-cuda-2204/`）；上游不按版本分仓（`archive.ubuntu.com/ubuntu/`、`pypi.org/simple/`、`download.pytorch.org/whl/`）时 `mount` 不带版本，版本由客户端 URL 的 rel 段表达（`dists/noble`、`cu130`） |
 | `upstreams` | array | 是 | — | 至少一项；顺序即优先级 |
 | `index_ttl` | string | 否 | 跟随上游 | `60s` / `5m` 写法，仅管该挂载点的**索引页**复验窗口；不写则按上游响应的 `Cache-Control` 判定新鲜度，上游没发头时兜底 `5m`（见 index-url-simple.md 第 8 节） |
-| `stale_on_error` | bool | 否 | `false` | 上游超时 / 连不上 / 回 5xx 时怎么办：`false` 如实返回 502 告知客户端异常，`true` 退化为本地过期副本并回 `X-Pipevine-Cache: stale`。**按挂载点取值**，不同挂载点可不同（pypi 不给旧数据、pytorch 给），见 index-url-simple.md 第 8 节 |
+| `stale_on_error` | bool | 否 | `false` | 上游超时 / 连不上 / 回 5xx 时怎么办：`false` 如实返回 502 告知客户端异常，`true` 退化为本地过期副本并回 `X-Pipevine-Cache: stale`。**按挂载点取值**，不同挂载点可不同（pypi 不给旧数据、pytorch 给），见 index-url-simple.md 第 8 节。**当前代码尚未按此字段分支：上游失败时总是返回旧副本。** |
 | `fallback_on_not_found` | bool | 否 | `false` | 为 true 时 404/410 也切下一个源站（go 语义；pip/apt 保持 false） |
 | `quota_bytes` | int | 否 | 0 | 0 表示跟随全局上限（`cache_total_bytes`，在挂载点间均分）；全局也不写表示不限制，此时该挂载点不做配额淘汰。只有显式写值才启用淘汰 |
 
@@ -132,6 +132,8 @@ routes.json: mounts[3].upstreams: 至少需要一个上游
 - 不做文件系统自动监听：半写入的中间状态容易被读到，改为"写完再显式 reload"。
 
 ## 8. WebUI 与文件的契约
+
+> **状态**：本节描述的是**写接口的设计稿，代码尚未实现**。当前代码只提供只读监控（`/admin/`、`/admin/api/overview`、`/admin/api/catalog`，见 [monitoring.md](monitoring.md)）与既有的 `POST /admin/routes/reload`；下面的 `GET/PUT /admin/routes` 与 `/admin/routes/validate` 未落地。
 
 写操作一律**整份 PUT**，不做增量 patch：
 
@@ -186,4 +188,5 @@ routes.json: mounts[3].upstreams: 至少需要一个上游
 - 源站健康探测与自动降级（现有冷却窗口已够）
 - 权重 / 随机 / 并发竞速（出口带宽稀缺，见 design.md 2.3）
 - WebUI 的历史版本管理（只留 `.bak` 一版）
+- 路由写接口（`GET/PUT /admin/routes`、`/admin/routes/validate`）与缓存清理操作
 - 多实例共享同一 `routes.json` 的分布式一致性（单机单写者假设）

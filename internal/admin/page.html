@@ -1,0 +1,799 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Pipevine 监控</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #151b23;
+    --panel-2: #1b232d;
+    --line: #273140;
+    --text: #d8dee9;
+    --muted: #8b98a8;
+    --accent: #4cc38a;
+    --accent-2: #58a6ff;
+    --warn: #e3b341;
+    --err: #f85149;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 18px 22px 40px;
+    background: var(--bg); color: var(--text);
+    font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  a { color: var(--accent-2); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  h1 { margin: 0; font-size: 20px; font-weight: 650; letter-spacing: .3px; }
+  h1 span { color: var(--muted); font-weight: 400; font-size: 14px; margin-left: 6px; }
+  h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  .top { display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; flex-wrap: wrap; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .mono { font-family: var(--mono); }
+  .actions { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 12px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    border: 1px solid var(--line); border-radius: 999px;
+    padding: 3px 10px; color: var(--muted); background: var(--panel);
+  }
+  .pill.ok { color: var(--accent); border-color: #245c43; }
+  .pill.err { color: var(--err); border-color: #6b2c2c; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  button {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 11px; cursor: pointer; font-size: 12px;
+  }
+  button:hover { border-color: #3b4b60; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; margin: 16px 0; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; }
+  .card .k { color: var(--muted); font-size: 12px; }
+  .card .v { font-size: 22px; font-weight: 650; margin-top: 4px; font-family: var(--mono); }
+  .card .s { color: var(--muted); font-size: 12px; margin-top: 3px; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px 14px; margin-bottom: 14px; }
+  .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+  .panel-head h2 { display: flex; align-items: center; gap: 8px; }
+  .subhead { margin: 12px 0 6px; color: var(--muted); font-size: 12px; }
+  .count { color: var(--muted); font-size: 12px; font-weight: 400; }
+  .grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
+  @media (max-width: 1180px) { .grid2 { grid-template-columns: minmax(0, 1fr); } }
+  .scroll { overflow: auto; border: 1px solid var(--line); border-radius: 6px; max-height: 340px; }
+  .scroll.tall { max-height: 560px; }
+  table { border-collapse: collapse; width: 100%; min-width: 720px; }
+  th, td { text-align: left; padding: 6px 9px; border-bottom: 1px solid #202834; vertical-align: top; }
+  th { position: sticky; top: 0; z-index: 1; background: var(--panel-2); color: var(--muted); font-weight: 600; font-size: 12px; white-space: nowrap; }
+  tr:hover td { background: #18202a; }
+  td.num, th.num { text-align: right; font-family: var(--mono); white-space: nowrap; }
+  td.path { font-family: var(--mono); font-size: 12px; color: #b7c4d4; }
+  td.res { max-width: 340px; }
+  .sub {
+    color: var(--muted); font-size: 11px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 300px;
+  }
+  .ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .dir { max-width: 360px; }
+  .key { max-width: 460px; }
+  .up { max-width: 280px; }
+  .mpath { max-width: 200px; }
+  .mproto { max-width: 170px; }
+  .tooltip {
+    position: fixed; z-index: 100; display: none; pointer-events: none;
+    max-width: min(680px, 80vw); padding: 8px 10px;
+    background: #0b1016; color: var(--text); border: 1px solid #3b4b60;
+    border-radius: 6px; box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+    font: 12px/1.5 var(--mono); white-space: pre-wrap; word-break: break-all;
+  }
+  .bar { height: 4px; background: #222c38; border-radius: 3px; overflow: hidden; margin-top: 5px; min-width: 90px; }
+  .bar > i { display: block; height: 100%; background: var(--accent); }
+  .bar.warn > i { background: var(--warn); }
+  .bar.err > i { background: var(--err); }
+  .tag { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 11px; border: 1px solid var(--line); color: var(--muted); }
+  .tag.hit { color: var(--accent); border-color: #245c43; }
+  .tag.miss { color: var(--warn); border-color: #6b5a22; }
+  .tag.stale { color: var(--err); border-color: #6b2c2c; }
+  .tag.bypass { color: var(--accent-2); border-color: #264b73; }
+  .tag.done { color: var(--accent); border-color: #245c43; }
+  .tag.failed { color: var(--err); border-color: #6b2c2c; }
+  .tag.running { color: var(--accent-2); border-color: #264b73; }
+  .tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; }
+  input, select {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 5px 8px; font-size: 12px; font-family: inherit;
+  }
+  input::placeholder { color: #65717f; }
+  #search { width: 220px; }
+  .empty { color: var(--muted); text-align: center; padding: 22px 0; }
+  .err-box { display: none; margin: 0 0 12px; padding: 9px 12px; border: 1px solid #6b2c2c; background: #2a1618; color: #ffb4ae; border-radius: 6px; font-size: 12px; }
+  footer { color: var(--muted); font-size: 12px; margin-top: 8px; display: flex; gap: 14px; flex-wrap: wrap; }
+  code { font-family: var(--mono); }
+</style>
+</head>
+<body>
+  <header class="top">
+    <div>
+      <h1>Pipevine <span>只读监控</span></h1>
+      <div id="meta" class="muted">加载中…</div>
+    </div>
+    <div class="actions">
+      <span id="status" class="pill"><span class="dot"></span>连接中</span>
+      <a href="/llms.txt" target="_blank" rel="noreferrer">llms.txt</a>
+      <a href="/capabilities.txt" target="_blank" rel="noreferrer">capabilities.txt</a>
+      <button id="pause" type="button">暂停刷新</button>
+    </div>
+  </header>
+
+  <div id="error" class="err-box"></div>
+
+  <section class="cards">
+    <div class="card"><div class="k">客户端任务</div><div class="v" id="k-clients">-</div><div class="s" id="k-clients-sub">—</div></div>
+    <div class="card"><div class="k">上游下载</div><div class="v" id="k-downloads">-</div><div class="s" id="k-downloads-sub">—</div></div>
+    <div class="card"><div class="k">缓存占用</div><div class="v" id="k-used">-</div><div class="s" id="k-used-sub">—</div></div>
+    <div class="card"><div class="k">本次运行命中 / 未命中</div><div class="v" id="k-hits">-</div><div class="s" id="k-hits-sub">—</div></div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><h2>挂载点</h2><span class="muted" id="mount-summary"></span></div>
+    <div class="scroll">
+      <table>
+        <thead><tr>
+          <th>挂载点</th><th>协议 / 分区</th><th>缓存目录</th>
+          <th class="num">占用 / 配额</th><th class="num">对象</th>
+          <th class="num">命中</th><th class="num">未命中</th>
+          <th class="num">任务（客户端/回源）</th><th class="num">速率（下行/回源）</th>
+          <th>TTL / 策略</th>
+        </tr></thead>
+        <tbody id="mount-rows"><tr><td colspan="10" class="empty">加载中…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <div class="grid2">
+    <section class="panel">
+      <div class="panel-head"><h2>客户端任务 <span class="count" id="client-count"></span></h2></div>
+      <div class="scroll">
+        <table>
+          <thead><tr>
+            <th>客户端</th><th>挂载点</th><th>资源</th><th class="num">进度</th>
+            <th class="num">速率</th><th class="num">剩余</th><th>开始</th><th>状态</th>
+          </tr></thead>
+          <tbody id="client-rows"><tr><td colspan="8" class="empty">暂无进行中的请求</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head"><h2>上游下载 <span class="count" id="download-count"></span></h2></div>
+      <div class="scroll">
+        <table>
+          <thead><tr>
+            <th>挂载点</th><th>资源</th><th>上游</th><th class="num">进度</th>
+            <th class="num">速率</th><th class="num">剩余</th><th>开始</th>
+          </tr></thead>
+          <tbody id="download-rows"><tr><td colspan="7" class="empty">暂无回源下载</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>最近完成 <span class="count" id="finished-count"></span></h2>
+      <span class="muted">仅保留最近 20 条；时间为本机时间</span>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr>
+          <th>类型</th><th>挂载点</th><th>资源</th><th>客户端</th>
+          <th>开始</th><th>完成</th><th class="num">耗时</th><th class="num">字节</th><th>结果</th>
+        </tr></thead>
+        <tbody id="finished-rows"><tr><td colspan="9" class="empty">暂无已完成任务</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head">
+      <h2>包与缓存对象 <span class="count" id="catalog-count"></span></h2>
+      <div class="tools">
+        <select id="mount-select" aria-label="选择挂载点"></select>
+        <input id="search" type="search" placeholder="搜索包名 / 版本 / 路径">
+        <select id="kind-filter" aria-label="类型过滤">
+          <option value="">全部类型</option>
+          <option value="file">文件</option>
+          <option value="index">索引页</option>
+          <option value="package">deb 包</option>
+          <option value="metadata">仓库元数据</option>
+          <option value="internal">内部登记</option>
+        </select>
+        <label class="muted"><input id="only-hits" type="checkbox"> 只看命中 &gt; 0</label>
+      </div>
+    </div>
+    <div class="muted" id="catalog-info">等待扫描…</div>
+
+    <div class="subhead">按包汇总 <span class="muted">（命中数为该包所有对象之和，不受类型 / 命中过滤影响）</span></div>
+    <div class="scroll" style="max-height: 280px">
+      <table>
+        <thead><tr>
+          <th>包</th><th class="num">版本数</th><th class="num">对象数</th>
+          <th class="num">大小</th><th class="num">命中</th><th>最近访问</th>
+        </tr></thead>
+        <tbody id="package-rows"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+      </table>
+    </div>
+
+    <div class="subhead">对象明细</div>
+    <div class="scroll tall">
+      <table>
+        <thead><tr>
+          <th>包</th><th>版本 / 对象</th><th>类型</th><th class="num">大小</th>
+          <th class="num">命中</th><th>最近访问</th><th>上游</th><th>缓存键</th>
+        </tr></thead>
+        <tbody id="catalog-rows"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <footer>
+    <span>刷新：概览 2s / 清单 15s</span>
+    <span>命中计数最多延迟约 10s 落盘</span>
+    <span>速率与剩余时间为轮询间隔内的瞬时值</span>
+    <a href="/" target="_blank" rel="noreferrer">挂载点首页</a>
+  </footer>
+
+<div id="tooltip" class="tooltip" role="tooltip"></div>
+<script>
+(function () {
+  'use strict';
+
+  const $ = function (id) { return document.getElementById(id); };
+  const OVERVIEW_MS = 2000;
+  const CATALOG_MS = 15000;
+  const MAX_ROWS = 1000;
+
+  let overview = null;
+  let catalog = null;
+  let selectedMount = '';
+  let paused = false;
+  let overviewTimer = null;
+  let catalogTimer = null;
+  let catalogBusy = false;
+
+  function fmtBytes(n) {
+    if (n === null || n === undefined || isNaN(n)) return '—';
+    n = Number(n);
+    if (n < 0) return '—';
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+    return (n / 1073741824).toFixed(2) + ' GB';
+  }
+  function fmtRate(n) {
+    if (n === null || n === undefined || isNaN(n)) return '—';
+    return fmtBytes(n) + '/s';
+  }
+  function fmtDuration(sec) {
+    if (sec === null || sec === undefined || isNaN(sec) || sec < 0) return '—';
+    sec = Math.floor(sec);
+    if (sec < 60) return sec + 's';
+    const m = Math.floor(sec / 60), s = sec % 60;
+    if (m < 60) return m + 'm' + (s ? ' ' + s + 's' : '');
+    const h = Math.floor(m / 60), mm = m % 60;
+    if (h < 24) return h + 'h' + (mm ? ' ' + mm + 'm' : '');
+    return Math.floor(h / 24) + 'd' + (h % 24) + 'h';
+  }
+  function fmtTime(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '—';
+    return d.toLocaleTimeString('zh-CN', { hour12: false });
+  }
+  function fmtElapsed(sec) {
+    if (sec === null || sec === undefined || isNaN(sec) || sec < 0) return '—';
+    if (sec < 1) return Math.round(sec * 1000) + 'ms';
+    return fmtDuration(sec);
+  }
+  function fmtDateTime(iso) {
+    if (!iso) return '—';
+    const d = new Date(iso);
+    if (isNaN(d.getTime())) return '—';
+    const p = function (n) { return String(n).padStart(2, '0'); };
+    return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+      p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+  function hostOf(raw) {
+    if (!raw) return '—';
+    try { return new URL(raw).host; } catch (e) { return raw; }
+  }
+  function stateTag(state) {
+    const map = {
+      running: '进行中', hit: '命中', miss: '回源', stale: '旧副本', bypass: '透传',
+      done: '完成', failed: '失败',
+    };
+    const cls = state || 'running';
+    const span = document.createElement('span');
+    span.className = 'tag ' + cls;
+    span.textContent = map[state] || state || '进行中';
+    return span;
+  }
+  function cell(text, cls) {
+    const td = document.createElement('td');
+    if (cls) td.className = cls;
+    if (text instanceof Node) td.appendChild(text);
+    else td.textContent = (text === null || text === undefined || text === '') ? '—' : String(text);
+    return td;
+  }
+  function sub(text, tipText) {
+    const div = document.createElement('div');
+    div.className = 'sub';
+    div.textContent = text;
+    const tip = tipText || text;
+    if (tip && String(tip).length > 32) div.dataset.tip = String(tip);
+    return div;
+  }
+  function ellipsis(text, cls, tipText) {
+    const div = document.createElement('div');
+    div.className = 'ellipsis' + (cls ? ' ' + cls : '');
+    div.textContent = text || '—';
+    const tip = tipText || text;
+    if (tip) div.dataset.tip = String(tip);
+    return div;
+  }
+  function progress(bytes, total) {
+    const box = document.createElement('div');
+    const label = document.createElement('div');
+    label.className = 'mono';
+    label.textContent = fmtBytes(bytes) + (total > 0 ? ' / ' + fmtBytes(total) : '');
+    box.appendChild(label);
+    if (total > 0) {
+      const bar = document.createElement('div');
+      bar.className = 'bar' + (bytes >= total ? '' : (bytes / total > 0.8 ? ' warn' : ''));
+      const fill = document.createElement('i');
+      fill.style.width = Math.max(1, Math.min(100, bytes / total * 100)) + '%';
+      bar.appendChild(fill);
+      box.appendChild(bar);
+    }
+    return box;
+  }
+  function quotaBar(used, quota) {
+    const box = document.createElement('div');
+    const label = document.createElement('div');
+    label.className = 'mono';
+    label.textContent = fmtBytes(used) + ' / ' + (quota > 0 ? fmtBytes(quota) : '不限');
+    box.appendChild(label);
+    if (quota > 0) {
+      const ratio = used / quota;
+      const bar = document.createElement('div');
+      bar.className = 'bar' + (ratio >= 0.9 ? ' err' : (ratio >= 0.75 ? ' warn' : ''));
+      const fill = document.createElement('i');
+      fill.style.width = Math.max(1, Math.min(100, ratio * 100)) + '%';
+      bar.appendChild(fill);
+      box.appendChild(bar);
+      const s = document.createElement('div');
+      s.className = 'sub';
+      s.textContent = (ratio * 100).toFixed(1) + '%';
+      box.appendChild(s);
+    }
+    return box;
+  }
+  function row(cells) {
+    const tr = document.createElement('tr');
+    cells.forEach(function (c) { tr.appendChild(c); });
+    return tr;
+  }
+  function emptyRow(tbody, cols, text) {
+    tbody.textContent = '';
+    const tr = document.createElement('tr');
+    const td = cell(text, 'empty');
+    td.colSpan = cols;
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+  function setStatus(ok, text) {
+    const el = $('status');
+    el.className = 'pill ' + (ok ? 'ok' : 'err');
+    el.textContent = '';
+    const dot = document.createElement('span');
+    dot.className = 'dot';
+    el.appendChild(dot);
+    el.appendChild(document.createTextNode(text));
+  }
+  function showError(text) {
+    const el = $('error');
+    if (!text) { el.style.display = 'none'; el.textContent = ''; return; }
+    el.style.display = 'block';
+    el.textContent = text;
+  }
+
+  async function getJSON(url) {
+    const resp = await fetch(url, { cache: 'no-store', headers: { 'Accept': 'application/json' } });
+    if (!resp.ok) {
+      const body = await resp.text();
+      throw new Error(resp.status + ' ' + (body || resp.statusText));
+    }
+    return resp.json();
+  }
+
+  function renderOverview(data) {
+    overview = data;
+    const totals = data.totals || {};
+    $('meta').textContent = '监听 ' + data.listen + ' · 缓存根 ' + data.cache_dir +
+      ' · 已运行 ' + fmtDuration(data.uptime_seconds) + ' · 更新于 ' + fmtTime(data.now);
+
+    $('k-clients').textContent = totals.client_tasks || 0;
+    $('k-clients-sub').textContent = '下行合计 ' + fmtRate(totals.client_rate);
+    $('k-downloads').textContent = totals.download_tasks || 0;
+    $('k-downloads-sub').textContent = '回源合计 ' + fmtRate(totals.download_rate);
+    $('k-used').textContent = fmtBytes(totals.used_bytes);
+    $('k-used-sub').textContent = totals.quota_limited
+      ? '配额合计 ' + fmtBytes(totals.quota_bytes)
+      : '未配置总配额（不淘汰）';
+    $('k-hits').textContent = (totals.hits || 0) + ' / ' + (totals.misses || 0);
+    $('k-hits-sub').textContent = '下发 ' + fmtBytes(totals.bytes_served) + ' · 回源 ' + fmtBytes(totals.upstream_bytes);
+
+    renderMounts(data.mounts || []);
+    renderClients(data.clients || []);
+    renderDownloads(data.downloads || []);
+    renderFinished(data.finished || []);
+    syncMountSelect(data.mounts || []);
+  }
+
+  function renderMounts(mounts) {
+    const tbody = $('mount-rows');
+    tbody.textContent = '';
+    if (!mounts.length) { emptyRow(tbody, 10, '没有挂载点'); return; }
+    mounts.forEach(function (m) {
+      const dir = ellipsis(m.dir, 'mono dir', m.dir);
+      const policy = document.createElement('div');
+      policy.appendChild(sub('TTL ' + (m.metadata_ttl || '—')));
+      policy.appendChild(sub((m.stale_on_error ? 'stale_on_error' : 'stale 关闭') + ' · ' +
+        (m.fallback_on_not_found ? '404 回退' : '404 不切换')));
+      const usedCell = quotaBar(m.used_bytes, m.quota_bytes);
+      usedCell.title = '目录扫描占用（含 .pvmeta / _maps / _tmp，10 秒缓存）';
+      const tr = row([
+        cell(ellipsis(m.path, 'mono mpath', m.path), 'mono'),
+        cell(ellipsis(m.protocol + ' / ' + m.id, 'mproto', m.protocol + ' / ' + m.id)),
+        cell(dir, 'path'),
+        cell(usedCell, 'num'),
+        cell(m.objects >= 0 ? m.objects : '—', 'num'),
+        cell(m.hits || 0, 'num'),
+        cell(m.misses || 0, 'num'),
+        cell((m.client_tasks || 0) + ' / ' + (m.download_tasks || 0), 'num'),
+        cell(fmtRate(m.client_rate) + ' / ' + fmtRate(m.download_rate), 'num'),
+        cell(policy),
+      ]);
+      tbody.appendChild(tr);
+    });
+    const limited = mounts.filter(function (m) { return m.quota_bytes > 0; }).length;
+    $('mount-summary').textContent = mounts.length + ' 个挂载点，' + limited + ' 个配置了独立配额';
+  }
+
+  function renderClients(clients) {
+    const tbody = $('client-rows');
+    $('client-count').textContent = clients.length ? '(' + clients.length + ')' : '';
+    tbody.textContent = '';
+    if (!clients.length) { emptyRow(tbody, 8, '暂无进行中的请求'); return; }
+    clients.forEach(function (c) {
+      const who = document.createElement('div');
+      who.textContent = c.client || '—';
+      if (c.agent) who.appendChild(sub(c.agent));
+      const res = document.createElement('div');
+      res.appendChild(ellipsis(c.label || c.key || '—', '', c.label || c.key || ''));
+      res.appendChild(sub(c.uri || c.key || ''));
+      const tr = row([
+        cell(who, 'res'),
+        cell(c.mount, 'mono'),
+        cell(res, 'res'),
+        cell(progress(c.bytes, c.total), 'num'),
+        cell(fmtRate(c.rate), 'num'),
+        cell(fmtDuration(c.eta_seconds), 'num'),
+        cell(fmtDateTime(c.started_at)),
+        cell(stateTag(c.state)),
+      ]);
+      tbody.appendChild(tr);
+    });
+  }
+
+  function renderDownloads(downloads) {
+    const tbody = $('download-rows');
+    $('download-count').textContent = downloads.length ? '(' + downloads.length + ')' : '';
+    tbody.textContent = '';
+    if (!downloads.length) { emptyRow(tbody, 7, '暂无回源下载'); return; }
+    downloads.forEach(function (d) {
+      const res = document.createElement('div');
+      res.appendChild(ellipsis(d.label || d.key || '—', '', d.label || d.key || ''));
+      res.appendChild(sub(d.key || ''));
+      const up = document.createElement('div');
+      up.className = 'up';
+      up.appendChild(ellipsis(hostOf(d.upstream), '', d.upstream || ''));
+      if (d.upstream) up.appendChild(sub(d.upstream, d.upstream));
+      const tr = row([
+        cell(d.mount, 'mono'),
+        cell(res, 'res'),
+        cell(up, 'res'),
+        cell(progress(d.bytes, d.total), 'num'),
+        cell(fmtRate(d.rate), 'num'),
+        cell(fmtDuration(d.eta_seconds), 'num'),
+        cell(fmtDateTime(d.started_at)),
+      ]);
+      tbody.appendChild(tr);
+    });
+  }
+  
+  function renderFinished(finished) {
+    const tbody = $('finished-rows');
+    $('finished-count').textContent = finished.length ? '(' + finished.length + ')' : '';
+    tbody.textContent = '';
+    if (!finished.length) { emptyRow(tbody, 9, '暂无已完成任务'); return; }
+    finished.forEach(function (f) {
+      const type = document.createElement('span');
+      type.className = 'tag ' + (f.kind === 'download' ? 'bypass' : 'hit');
+      type.textContent = f.kind === 'download' ? '回源' : '客户端';
+      const res = document.createElement('div');
+      res.appendChild(ellipsis(f.label || f.key || '—', '', f.label || f.key || ''));
+      res.appendChild(sub(f.key || f.uri || ''));
+      const who = document.createElement('div');
+      who.textContent = f.client || '—';
+      if (f.agent) who.appendChild(sub(f.agent));
+      const bytes = document.createElement('div');
+      bytes.className = 'mono';
+      bytes.textContent = fmtBytes(f.bytes) + (f.total > 0 ? ' / ' + fmtBytes(f.total) : '');
+      tbody.appendChild(row([
+        cell(type),
+        cell(f.mount, 'mono'),
+        cell(res, 'res'),
+        cell(who, 'res'),
+        cell(fmtDateTime(f.started_at)),
+        cell(fmtDateTime(f.finished_at)),
+        cell(fmtElapsed(f.elapsed_seconds), 'num'),
+        cell(bytes, 'num'),
+        cell(stateTag(f.state)),
+      ]));
+    });
+  }
+
+  function syncMountSelect(mounts) {
+    const select = $('mount-select');
+    const paths = mounts.map(function (m) { return m.path; });
+    const existing = Array.from(select.options).map(function (o) { return o.value; });
+    if (existing.length !== paths.length || existing.some(function (v, i) { return v !== paths[i]; })) {
+      const current = selectedMount;
+      select.textContent = '';
+      mounts.forEach(function (m) {
+        const opt = document.createElement('option');
+        opt.value = m.path;
+        opt.textContent = m.path + ' (' + m.protocol + ')';
+        select.appendChild(opt);
+      });
+      if (paths.indexOf(current) >= 0) select.value = current;
+    }
+    selectedMount = select.value || (paths.length ? paths[0] : '');
+    if (!selectedMount) {
+      catalog = null;
+      $('catalog-info').textContent = '没有挂载点';
+      emptyRow($('catalog-rows'), 8, '没有挂载点');
+    }
+  }
+
+  async function loadCatalog(force) {
+    if (!selectedMount || catalogBusy) return;
+    if (!force && paused) return;
+    catalogBusy = true;
+    try {
+      const data = await getJSON('/admin/api/catalog?mount=' + encodeURIComponent(selectedMount));
+      catalog = data;
+      renderCatalog();
+    } catch (e) {
+      showError('缓存清单加载失败：' + e.message);
+    } finally {
+      catalogBusy = false;
+    }
+  }
+
+  function renderPackages(packages, q) {
+    const tbody = $('package-rows');
+    tbody.textContent = '';
+    const list = packages || [];
+    const filtered = list.filter(function (p) {
+      return !q || (p.name || '').toLowerCase().indexOf(q) >= 0;
+    });
+    if (!filtered.length) {
+      emptyRow(tbody, 6, list.length ? '没有匹配的包' : '缓存为空');
+      return;
+    }
+    filtered.slice(0, MAX_ROWS).forEach(function (p) {
+      tbody.appendChild(row([
+        cell(p.name),
+        cell(p.versions > 0 ? p.versions : '—', 'num'),
+        cell(p.objects, 'num'),
+        cell(fmtBytes(p.size), 'num'),
+        cell(p.hits || 0, 'num'),
+        cell(fmtTime(p.last_access)),
+      ]));
+    });
+    if (filtered.length > MAX_ROWS) {
+      const tr = row([cell('仅显示前 ' + MAX_ROWS + ' 个包，共 ' + filtered.length + ' 个，请用搜索收窄', 'empty')]);
+      tr.firstChild.colSpan = 6;
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderCatalog() {
+    const rows = $('catalog-rows');
+    const info = $('catalog-info');
+    if (!catalog || !catalog.mounts || !catalog.mounts.length) {
+      info.textContent = '没有数据';
+      emptyRow(rows, 8, '没有数据');
+      emptyRow($('package-rows'), 6, '没有数据');
+      $('catalog-count').textContent = '';
+      return;
+    }
+    const m = catalog.mounts[0];
+    const objects = m.objects || [];
+    const packages = m.packages || [];
+    const q = ($('search').value || '').trim().toLowerCase();
+    $('catalog-count').textContent = '(' + packages.length + ' 包 / ' + m.object_count + ' 对象)';
+    info.textContent = m.path + ' · ' + packages.length + ' 个包 · ' + m.object_count + ' 个对象 · 合计 ' + fmtBytes(m.total_bytes) +
+      ' · 占用 ' + fmtBytes(m.used_bytes) + ' / ' + (m.quota_bytes > 0 ? fmtBytes(m.quota_bytes) : '不限') +
+      ' · 扫描于 ' + fmtTime(catalog.generated_at);
+
+    renderPackages(packages, q);
+
+    const kind = $('kind-filter').value;
+    const onlyHits = $('only-hits').checked;
+    const filtered = objects.filter(function (o) {
+      if (kind && o.kind !== kind) return false;
+      if (onlyHits && !(o.hits > 0)) return false;
+      if (!q) return true;
+      return (o.package || '').toLowerCase().indexOf(q) >= 0 ||
+        (o.version || '').toLowerCase().indexOf(q) >= 0 ||
+        (o.label || '').toLowerCase().indexOf(q) >= 0 ||
+        (o.key || '').toLowerCase().indexOf(q) >= 0;
+    });
+
+    rows.textContent = '';
+    if (!filtered.length) {
+      emptyRow(rows, 8, objects.length ? '没有匹配的对象' : '缓存为空');
+      return;
+    }
+    const shown = filtered.slice(0, MAX_ROWS);
+    shown.forEach(function (o) {
+      const version = o.version || (o.label && o.label.indexOf('@') < 0 ? o.label : '');
+      const up = document.createElement('div');
+      up.className = 'up';
+      up.appendChild(ellipsis(hostOf(o.upstream), '', o.upstream || ''));
+      if (o.upstream) up.appendChild(sub(o.upstream, o.upstream));
+      const key = ellipsis(o.key, 'mono key', o.key);
+      const kindMap = { file: '文件', index: '索引页', package: 'deb 包', metadata: '元数据', internal: '内部' };
+      const tr = row([
+        cell(o.package || '—'),
+        cell(version, 'mono'),
+        cell(kindMap[o.kind] || o.kind),
+        cell(fmtBytes(o.size), 'num'),
+        cell(o.hits || 0, 'num'),
+        cell(fmtTime(o.last_access)),
+        cell(up),
+        cell(key, 'path'),
+      ]);
+      if (o.meta_error) tr.title = '元数据损坏: ' + o.meta_error;
+      rows.appendChild(tr);
+    });
+    if (filtered.length > MAX_ROWS) {
+      const tr = row([cell('仅显示前 ' + MAX_ROWS + ' 条，共 ' + filtered.length + ' 条，请用搜索或类型过滤收窄', 'empty')]);
+      tr.firstChild.colSpan = 8;
+      rows.appendChild(tr);
+    }
+  }
+
+  async function loadOverview() {
+    if (paused) return;
+    try {
+      const data = await getJSON('/admin/api/overview');
+      renderOverview(data);
+      setStatus(true, '正常');
+      showError('');
+      if (!catalog) loadCatalog(true);
+    } catch (e) {
+      setStatus(false, '连接失败');
+      showError('概览加载失败：' + e.message);
+    } finally {
+      scheduleOverview();
+    }
+  }
+
+  function scheduleOverview() {
+    if (overviewTimer) clearTimeout(overviewTimer);
+    if (paused) return;
+    overviewTimer = setTimeout(loadOverview, OVERVIEW_MS);
+  }
+  function scheduleCatalog() {
+    if (catalogTimer) clearTimeout(catalogTimer);
+    if (paused) return;
+    catalogTimer = setTimeout(function () {
+      loadCatalog(false).finally(scheduleCatalog);
+    }, CATALOG_MS);
+  }
+
+  $('pause').addEventListener('click', function () {
+    paused = !paused;
+    $('pause').textContent = paused ? '继续刷新' : '暂停刷新';
+    if (paused) {
+      if (overviewTimer) clearTimeout(overviewTimer);
+      if (catalogTimer) clearTimeout(catalogTimer);
+      setStatus(true, '已暂停');
+    } else {
+      setStatus(true, '刷新中');
+      loadOverview();
+      scheduleCatalog();
+    }
+  });
+  $('mount-select').addEventListener('change', function () {
+    selectedMount = $('mount-select').value;
+    catalog = null;
+    loadCatalog(true);
+  });
+  ['search', 'kind-filter', 'only-hits'].forEach(function (id) {
+    $(id).addEventListener('input', function () { if (catalog) renderCatalog(); });
+    $(id).addEventListener('change', function () { if (catalog) renderCatalog(); });
+  });
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      if (overviewTimer) clearTimeout(overviewTimer);
+      if (catalogTimer) clearTimeout(catalogTimer);
+    } else if (!paused) {
+      loadOverview();
+      scheduleCatalog();
+    }
+  });
+
+  const tooltip = $('tooltip');
+  let tooltipVisible = false;
+
+  function hideTooltip() {
+    tooltip.style.display = 'none';
+    tooltipVisible = false;
+  }
+  function moveTooltip(x, y) {
+    const pad = 12;
+    const rect = tooltip.getBoundingClientRect();
+    let left = x + 16;
+    let top = y + 18;
+    if (left + rect.width > window.innerWidth - pad) left = Math.max(pad, x - rect.width - 16);
+    if (top + rect.height > window.innerHeight - pad) top = Math.max(pad, y - rect.height - 14);
+    tooltip.style.left = left + 'px';
+    tooltip.style.top = top + 'px';
+  }
+  function showTooltip(text, x, y) {
+    if (!text) return;
+    tooltip.textContent = text;
+    tooltip.style.display = 'block';
+    tooltipVisible = true;
+    moveTooltip(x, y);
+  }
+  function tipElement(e) {
+    const target = e.target instanceof Element ? e.target : e.target.parentElement;
+    return target ? target.closest('[data-tip]') : null;
+  }
+
+  document.addEventListener('mouseover', function (e) {
+    const el = tipElement(e);
+    if (!el) return;
+    showTooltip(el.getAttribute('data-tip'), e.clientX, e.clientY);
+  });
+  document.addEventListener('mousemove', function (e) {
+    if (tooltipVisible) moveTooltip(e.clientX, e.clientY);
+  });
+  document.addEventListener('mouseout', function (e) {
+    const el = tipElement(e);
+    if (el && !el.contains(e.relatedTarget)) hideTooltip();
+  });
+  document.addEventListener('click', hideTooltip);
+  window.addEventListener('scroll', hideTooltip, true);
+
+  loadOverview();
+  scheduleCatalog();
+})();
+</script>
+</body>
+</html>

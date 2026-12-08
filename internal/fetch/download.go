@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/eleksbai/pipevine/internal/cache"
+	"github.com/eleksbai/pipevine/internal/stats"
 )
 
 // Source 建立一条上游响应。返回的 *http.Response 由下载通道负责关闭。
@@ -35,24 +36,32 @@ type Request struct {
 	Key string
 	// Mutable 为 true 时对象按 TTL 复核（索引页、Release 等）。
 	Mutable bool
-	Source  Source
+	// Mount / Client / Agent / URI / Label 只用于监控页展示，不参与缓存键。
+	Mount  string
+	Client string
+	Agent  string
+	URI    string
+	Label  string
+	Source Source
 }
 
 // Downloader 维护「缓存键 → 进行中的下载」映射。
 type Downloader struct {
 	idleTimeout time.Duration
 	baseCtx     context.Context
+	tracker     *stats.Tracker
 
 	mu sync.Mutex
 	m  map[string]*Download
 }
 
 // New 创建下载通道。baseCtx 用于让进行中的下载在进程退出时被取消。
-func New(baseCtx context.Context, idleTimeout time.Duration) *Downloader {
+// tracker 可以为 nil（不接监控页）。
+func New(baseCtx context.Context, idleTimeout time.Duration, tracker *stats.Tracker) *Downloader {
 	if idleTimeout <= 0 {
 		idleTimeout = time.Minute
 	}
-	return &Downloader{idleTimeout: idleTimeout, baseCtx: baseCtx, m: map[string]*Download{}}
+	return &Downloader{idleTimeout: idleTimeout, baseCtx: baseCtx, tracker: tracker, m: map[string]*Download{}}
 }
 
 // Download 是一条进行中的下载（也可能已经完成并落盘）。
@@ -61,6 +70,9 @@ type Download struct {
 	alias *cache.Alias
 	owner *Downloader
 	meta  *cache.Meta
+
+	// taskID 是监控页里的任务 id；未接统计时为 0。
+	taskID int64
 
 	tmpPath string
 	file    *os.File
@@ -112,6 +124,9 @@ func (d *Downloader) Fetch(ctx context.Context, a *cache.Alias, req Request) (*D
 		meta:    &cache.Meta{Mutable: req.Mutable},
 	}
 	dl.cond = sync.NewCond(&dl.mu)
+	if d.tracker != nil {
+		dl.taskID = d.tracker.BeginDownload(req.Mount, req.Client, req.Agent, req.URI, req.Label, req.Key, dl)
+	}
 	d.m[mapKey] = dl
 	d.mu.Unlock()
 
@@ -162,6 +177,11 @@ func (d *Download) run(mapKey string, src Source) {
 	d.readyOnce.Do(func() { close(d.ready) })
 	d.mu.Unlock()
 
+	if d.owner.tracker != nil {
+		d.owner.tracker.SetUpstream(d.taskID, upstreamURL)
+		d.owner.tracker.SetTotal(d.taskID, resp.ContentLength)
+	}
+
 	timer := time.AfterFunc(d.owner.idleTimeout, cancel)
 	defer timer.Stop()
 
@@ -210,6 +230,13 @@ func (d *Download) run(mapKey string, src Source) {
 	refs := d.refs
 	d.mu.Unlock()
 
+	if d.owner.tracker != nil {
+		state := "done"
+		if err != nil {
+			state = "failed"
+		}
+		d.owner.tracker.EndWithState(d.taskID, state)
+	}
 	if refs == 0 {
 		d.file.Close()
 	}
@@ -231,6 +258,9 @@ func (d *Download) finishEarly(mapKey string, err error) {
 	refs := d.refs
 	d.mu.Unlock()
 
+	if d.owner.tracker != nil {
+		d.owner.tracker.EndWithState(d.taskID, "failed")
+	}
 	if refs == 0 {
 		d.file.Close()
 	}
@@ -238,6 +268,14 @@ func (d *Download) finishEarly(mapKey string, err error) {
 
 // Key 返回缓存键。
 func (d *Download) Key() string { return d.key }
+
+// Bytes 返回已写入磁盘（即已从上游读到）的字节数，实现 stats.Progress。
+// 监控页会在另一个 goroutine 里读它。
+func (d *Download) Bytes() int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.size
+}
 
 // Meta 返回元数据快照。
 func (d *Download) Meta() cache.Meta {
