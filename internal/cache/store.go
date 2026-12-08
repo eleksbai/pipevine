@@ -1,0 +1,473 @@
+// Package cache 实现按挂载点（别名）分库的磁盘缓存。
+//
+// 目录布局：
+//
+//	<cache-root>/<协议>/<别名>/<缓存键>              缓存对象
+//	<cache-root>/<协议>/<别名>/<缓存键>.pvmeta      对象元数据（JSON）
+//	<cache-root>/<协议>/<别名>/_tmp/                下载中的临时文件
+//
+// 下载先写 _tmp，完成后 rename 到目标位置（原子可见），启动时清理残留。
+package cache
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// MetaSuffix 是元数据旁文件的固定后缀。
+const MetaSuffix = ".pvmeta"
+
+// Meta 描述一个缓存对象。
+type Meta struct {
+	Size         int64     `json:"size"`
+	Upstream     string    `json:"upstream"`
+	ETag         string    `json:"etag,omitempty"`
+	LastModified string    `json:"last_modified,omitempty"`
+	ContentType  string    `json:"content_type,omitempty"`
+	FetchedAt    time.Time `json:"fetched_at"`
+	// Mutable 为 true 表示可变对象（索引页 / Release 等），需要 TTL 复核。
+	Mutable bool  `json:"mutable"`
+	Hits    int64 `json:"hits,omitempty"`
+}
+
+// Fresh 判断对象是否在 TTL 内可直接命中。
+func (m *Meta) Fresh(ttl time.Duration) bool {
+	if m == nil {
+		return false
+	}
+	if !m.Mutable {
+		return true
+	}
+	return time.Since(m.FetchedAt) < ttl
+}
+
+// Store 是缓存根目录。
+type Store struct {
+	root  string
+	log   *slog.Logger
+	mu    sync.Mutex
+	alias map[string]*Alias
+}
+
+// Open 打开（并初始化）缓存根目录，清理上次残留的临时文件。
+func Open(root string, log *slog.Logger) (*Store, error) {
+	abs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return nil, fmt.Errorf("创建缓存目录 %s: %w", abs, err)
+	}
+	s := &Store{root: abs, log: log, alias: map[string]*Alias{}}
+	s.purgeTemp(abs)
+	return s, nil
+}
+
+// purgeTemp 清理启动前未完成的下载残留。
+func (s *Store) purgeTemp(root string) {
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if !d.IsDir() {
+			return nil
+		}
+		if d.Name() != "_tmp" {
+			return nil
+		}
+		entries, rerr := os.ReadDir(path)
+		if rerr != nil {
+			return nil
+		}
+		for _, e := range entries {
+			p := filepath.Join(path, e.Name())
+			if rmErr := os.RemoveAll(p); rmErr == nil && s.log != nil {
+				s.log.Info(fmt.Sprintf("removed leftover temp file %s", p))
+			}
+		}
+		return filepath.SkipDir
+	})
+	if err != nil && s.log != nil {
+		s.log.Warn("clean temp dir failed", "err", err)
+	}
+}
+
+// Alias 返回（或创建）某个挂载点的存储区。
+func (s *Store) Alias(proto, id string, quota int64) (*Alias, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key := proto + "/" + id
+	if a, ok := s.alias[key]; ok {
+		return a, nil
+	}
+
+	dir := filepath.Join(s.root, proto, id)
+	for _, sub := range []string{"", "_tmp"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			return nil, fmt.Errorf("创建缓存目录 %s: %w", dir, err)
+		}
+	}
+	a := &Alias{id: id, proto: proto, dir: dir, quota: quota, log: s.log}
+	a.used = a.measure()
+	s.alias[key] = a
+	return a, nil
+}
+
+// Alias 是一个挂载点的缓存区。
+type Alias struct {
+	id, proto string
+	dir       string
+	quota     int64
+	log       *slog.Logger
+
+	mu   sync.Mutex
+	used int64
+
+	trimMu   sync.Mutex
+	lastTrim time.Time
+	trimOnce sync.Once
+}
+
+// Dir 返回该别名的缓存目录。
+func (a *Alias) Dir() string { return a.dir }
+
+// Used 返回该别名已占用的字节数。
+func (a *Alias) Used() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.used
+}
+
+// Quota 返回该别名的配额。
+func (a *Alias) Quota() int64 {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.quota
+}
+
+// SetQuota 在热重载后更新配额；已启动的淘汰协程下一轮即按新值判断。
+func (a *Alias) SetQuota(q int64) {
+	a.mu.Lock()
+	a.quota = q
+	a.mu.Unlock()
+}
+
+// measure 统计当前占用（启动时一次）。
+func (a *Alias) measure() int64 {
+	var total int64
+	_ = filepath.WalkDir(a.dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(path, MetaSuffix) || strings.Contains(path, string(os.PathSeparator)+"_tmp"+string(os.PathSeparator)) {
+			return nil
+		}
+		if info, err := d.Info(); err == nil {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// ValidKey 校验缓存键：必须是挂载点内的相对路径。
+func ValidKey(key string) error {
+	if key == "" {
+		return errors.New("空缓存键")
+	}
+	if strings.HasPrefix(key, "/") {
+		return fmt.Errorf("缓存键 %q 不能以 / 开头", key)
+	}
+	if strings.Contains(key, `\`) {
+		return fmt.Errorf("缓存键 %q 含非法字符", key)
+	}
+	for _, seg := range strings.Split(key, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("缓存键 %q 含非法路径段", key)
+		}
+	}
+	if strings.HasPrefix(key, "_tmp/") || strings.HasPrefix(key, "_tmp") {
+		return fmt.Errorf("缓存键 %q 使用了保留前缀", key)
+	}
+	return nil
+}
+
+// Path 返回缓存键对应的磁盘路径。
+func (a *Alias) Path(key string) (string, error) {
+	if err := ValidKey(key); err != nil {
+		return "", err
+	}
+	return filepath.Join(a.dir, filepath.FromSlash(key)), nil
+}
+
+func (a *Alias) metaPath(key string) (string, error) {
+	p, err := a.Path(key)
+	if err != nil {
+		return "", err
+	}
+	return p + MetaSuffix, nil
+}
+
+// LoadMeta 读取元数据；不存在时返回 (nil, nil)。
+func (a *Alias) LoadMeta(key string) (*Meta, error) {
+	mp, err := a.metaPath(key)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(mp)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var m Meta
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// SaveMeta 写入元数据。
+func (a *Alias) SaveMeta(key string, m *Meta) error {
+	mp, err := a.metaPath(key)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(mp), 0o755); err != nil {
+		return err
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	tmp := mp + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, mp)
+}
+
+// Open 打开缓存对象；不存在时返回 (nil, nil, nil)。
+func (a *Alias) Open(key string) (*os.File, *Meta, error) {
+	p, err := a.Path(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil, nil
+		}
+		return nil, nil, err
+	}
+	m, err := a.LoadMeta(key)
+	if err != nil {
+		// 元数据损坏时以文件本身为准。
+		info, statErr := f.Stat()
+		if statErr != nil {
+			f.Close()
+			return nil, nil, statErr
+		}
+		m = &Meta{Size: info.Size(), FetchedAt: info.ModTime(), Mutable: true}
+	}
+	return f, m, nil
+}
+
+// Touch 记录一次命中（只累加计数，不落盘）。
+func (a *Alias) Touch(key string, m *Meta) {
+	if m != nil {
+		m.Hits++
+	}
+	// 用 mtime 作为最近访问时间的低成本标记，供淘汰排序使用。
+	if p, err := a.Path(key); err == nil {
+		now := time.Now()
+		_ = os.Chtimes(p, now, now)
+	}
+}
+
+// Delete 删除缓存对象及其元数据。
+func (a *Alias) Delete(key string) {
+	p, err := a.Path(key)
+	if err != nil {
+		return
+	}
+	info, _ := os.Stat(p)
+	if err := os.Remove(p); err == nil {
+		os.Remove(p + MetaSuffix)
+		if info != nil {
+			a.mu.Lock()
+			a.used -= info.Size()
+			a.mu.Unlock()
+		}
+	}
+}
+
+// TempFile 在 _tmp 下创建一个下载中的临时文件。调用方负责关闭并 rename。
+func (a *Alias) TempFile(key string) (*os.File, string, error) {
+	if err := ValidKey(key); err != nil {
+		return nil, "", err
+	}
+	if err := os.MkdirAll(filepath.Join(a.dir, "_tmp"), 0o755); err != nil {
+		return nil, "", err
+	}
+	f, err := os.CreateTemp(filepath.Join(a.dir, "_tmp"), "dl-*")
+	if err != nil {
+		return nil, "", err
+	}
+	return f, f.Name(), nil
+}
+
+// Commit 把临时文件原子地放入缓存，并写入元数据。
+func (a *Alias) Commit(key, tmpPath string, m *Meta) error {
+	dst, err := a.Path(key)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if m.LastModified == "" {
+		m.LastModified = time.Now().UTC().Format(http.TimeFormat)
+	}
+	if m.FetchedAt.IsZero() {
+		m.FetchedAt = time.Now()
+	}
+
+	a.mu.Lock()
+	old, _ := os.Stat(dst)
+	if err := os.Rename(tmpPath, dst); err != nil {
+		a.mu.Unlock()
+		os.Remove(tmpPath)
+		return err
+	}
+	if old != nil {
+		a.used -= old.Size()
+	}
+	a.used += m.Size
+	a.mu.Unlock()
+
+	if err := a.SaveMeta(key, m); err != nil {
+		return err
+	}
+	a.maybeTrim()
+	return nil
+}
+
+// maybeTrim 在超出配额时触发淘汰（限频，避免每次写盘都扫描目录）。
+func (a *Alias) maybeTrim() {
+	a.trimMu.Lock()
+	defer a.trimMu.Unlock()
+	if a.Quota() <= 0 {
+		return
+	}
+	if a.Used() <= a.Quota() {
+		return
+	}
+	if time.Since(a.lastTrim) < 10*time.Second {
+		return
+	}
+	a.lastTrim = time.Now()
+	a.trimLocked()
+}
+
+type victim struct {
+	path string
+	size int64
+	mod  time.Time
+}
+
+// trimLocked 按最近访问时间（mtime）淘汰，直到回落到配额的 90%。
+func (a *Alias) trimLocked() {
+	var (
+		total   int64
+		victims []victim
+	)
+	_ = filepath.WalkDir(a.dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(path, MetaSuffix) {
+			return nil
+		}
+		if strings.Contains(path, string(os.PathSeparator)+"_tmp"+string(os.PathSeparator)) {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		total += info.Size()
+		victims = append(victims, victim{path: path, size: info.Size(), mod: info.ModTime()})
+		return nil
+	})
+
+	a.mu.Lock()
+	a.used = total
+	a.mu.Unlock()
+
+	target := a.Quota()
+	target -= target / 10
+	if total <= target {
+		return
+	}
+	sort.Slice(victims, func(i, j int) bool { return victims[i].mod.Before(victims[j].mod) })
+
+	now := time.Now()
+	for _, v := range victims {
+		if total <= target {
+			break
+		}
+		// 刚刚写入的对象可能仍被打开读取，跳过留给下一轮。
+		if now.Sub(v.mod) < time.Minute {
+			continue
+		}
+		if err := os.Remove(v.path); err != nil {
+			continue
+		}
+		os.Remove(v.path + MetaSuffix)
+		total -= v.size
+		a.mu.Lock()
+		a.used -= v.size
+		a.mu.Unlock()
+	}
+	if a.log != nil {
+		a.log.Info(fmt.Sprintf("evicted %d MiB of %s/%s (quota %d MiB)",
+			(total-a.Quota())>>20, a.proto, a.id, a.Quota()>>20))
+	}
+}
+
+// StartTrimmer 周期性地检查配额（长时间只有命中的场景也需收口）。
+// 幂等：热重载会反复调用它，只有第一次真正启动协程。
+func (a *Alias) StartTrimmer(every time.Duration, stop <-chan struct{}) {
+	a.trimOnce.Do(func() {
+		go func() {
+			t := time.NewTicker(every)
+			defer t.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-t.C:
+					if q := a.Quota(); q > 0 && a.Used() > q {
+						a.trimMu.Lock()
+						a.lastTrim = time.Now()
+						a.trimLocked()
+						a.trimMu.Unlock()
+					}
+				}
+			}
+		}()
+	})
+}

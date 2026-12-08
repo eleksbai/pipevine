@@ -1,0 +1,280 @@
+package httpx
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Access 记录一次访问，按 docs/logging.md 的字段化格式输出。
+//
+// 行格式：<来源> <对端> <事件> <包@版本> <路径> [<缓存状态>] [<状态码> <字节数> <耗时>]
+//
+//	client 127.0.0.1 REQ six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl miss
+//	client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl miss 200 11.0KB 88ms
+//	upstream pypi.org REQ six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl
+//	upstream pypi.org END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl 200 11.0KB 21ms/24ms
+//
+// 行数由场景决定（见 logging.md）：miss / stale 一律两行（REQ 立即打），
+// hit 只有超过慢阈值才多一行 REQ，HEAD 透传只有一行 END；
+// 回源才会有 upstream 行，天然成对。
+//
+// 调用方在入口 Begin 并 defer End；命中本地调 Hit，准备回源调 Upstream，
+// 拿到上游响应头后调 SetSource + UpstreamResponse，回源失败调 Fail。
+type Access struct {
+	log *slog.Logger
+	rec *Recorder
+
+	ip    string
+	uri   string
+	start time.Time
+	slow  int64 // 慢阈值（字节）：超过才为 hit 多打一行 REQ
+
+	label string // 对象标识，如 six@1.16.0 / six@*
+	state string // hit / miss / stale / bypass
+	head  bool   // HEAD 无正文，命中一律不打 REQ
+
+	reqSent bool // 已打过 client REQ
+	upSent  bool // 已打过 upstream REQ
+	upStart time.Time
+	upHdrAt time.Time
+	upCode  int
+	upBytes int64
+	upFail  string
+
+	hint   string // 预计的源站（域名）
+	source string // 实际命中的源站（域名）
+
+	ended bool
+}
+
+// Begin 为一个请求创建访问记录；w 由返回值的 Writer 替换使用。
+// slowBytes 是慢阈值，0 表示不区分快慢（命中一律单行）。
+func Begin(log *slog.Logger, w http.ResponseWriter, r *http.Request, slowBytes int64) *Access {
+	return &Access{
+		log:   log,
+		rec:   NewRecorder(w),
+		ip:    clientIP(r.RemoteAddr),
+		uri:   r.URL.RequestURI(),
+		start: time.Now(),
+		slow:  slowBytes,
+		head:  r.Method == http.MethodHead,
+	}
+}
+
+// Writer 返回统计用 writer。
+func (a *Access) Writer() http.ResponseWriter { return a.rec }
+
+// Label 设置对象标识（如 six@1.16.0、six@*），随后所有行都会带上。
+func (a *Access) Label(s string) {
+	if s != "" {
+		a.label = s
+	}
+}
+
+// Hit 命中本地缓存，不访问源站。size 是已知对象体积，超过慢阈值才多打一行 REQ。
+func (a *Access) Hit(source string, size int64) {
+	a.SetSource(source)
+	a.state = "hit"
+	if a.reqSent || a.head || size <= 0 || size <= a.slow {
+		return
+	}
+	a.reqSent = true
+	a.log.Info(fmt.Sprintf("client %s REQ %s %s hit %s",
+		a.ip, a.labelOrDash(), a.uri, fmtSize(size)))
+}
+
+// Bypass 标记本次透传（HEAD / 条件请求），只有一行 END，不打断点判定。
+func (a *Access) Bypass() {
+	if a.state == "" {
+		a.state = "bypass"
+	}
+}
+
+// Upstream 标记本次将访问源站：miss 先打 client REQ，再打 upstream REQ。
+// hint 是预计的源站地址，可传挂载点的主上游。
+func (a *Access) Upstream(hint string) {
+	if a.upSent {
+		return
+	}
+	a.upSent = true
+	a.upStart = time.Now()
+	if a.hint == "" {
+		a.hint = hostOf(hint)
+	}
+	if a.state == "" {
+		a.state = "miss"
+	}
+	if !a.reqSent && a.state == "miss" {
+		a.reqSent = true
+		a.log.Info(fmt.Sprintf("client %s REQ %s %s miss", a.ip, a.labelOrDash(), a.uri))
+	}
+	a.log.Info(fmt.Sprintf("upstream %s REQ %s %s", a.peer(), a.labelOrDash(), a.uri))
+}
+
+// UpstreamResponse 记录上游响应头到达；行在 End 时连同正文耗时一起打。
+func (a *Access) UpstreamResponse(code int) {
+	if !a.upSent || !a.upHdrAt.IsZero() {
+		return
+	}
+	a.upHdrAt = time.Now()
+	a.upCode = code
+}
+
+// UpstreamBytes 记录从上游读入的正文字节数；不设置时按 0 计。
+func (a *Access) UpstreamBytes(n int64) {
+	if n > 0 {
+		a.upBytes = n
+	}
+}
+
+// Fail 记录回源失败的原因，写进 upstream END 行的 failed 之后。
+func (a *Access) Fail(err error) {
+	if err == nil || a.upFail != "" {
+		return
+	}
+	a.upFail = failReason(err)
+}
+
+// SetSource 记录实际源站；raw 可以是完整 URL 或上游 base。
+func (a *Access) SetSource(raw string) {
+	if h := hostOf(raw); h != "" {
+		a.source = h
+	}
+}
+
+// End 收尾：先补 upstream END（若已回源），再打 client END。
+func (a *Access) End() {
+	if a.ended {
+		return
+	}
+	a.ended = true
+	now := time.Now()
+
+	if a.upSent {
+		a.log.Info(a.upstreamEndLine(now))
+	}
+
+	state := a.rec.Header().Get("X-Pipevine-Cache")
+	if state == "" {
+		state = a.state
+	}
+	if state == "" {
+		state = "-"
+	}
+
+	a.log.Info(fmt.Sprintf("client %s END %s %s %s %d %s %s",
+		a.ip, a.labelOrDash(), a.uri, state,
+		a.rec.Status(), fmtSize(a.rec.Bytes()), fmtDur(now.Sub(a.start))))
+}
+
+// upstreamEndLine 拼源站收尾行：状态码 字节数 头耗时/总耗时，或 failed 原因 总耗时。
+func (a *Access) upstreamEndLine(now time.Time) string {
+	head := fmt.Sprintf("upstream %s END %s %s", a.peer(), a.labelOrDash(), a.uri)
+	if a.upFail != "" {
+		return fmt.Sprintf("%s failed %s %s", head, a.upFail, fmtDur(now.Sub(a.upStart)))
+	}
+	hdrAt := a.upHdrAt
+	if hdrAt.IsZero() {
+		hdrAt = now
+	}
+	return fmt.Sprintf("%s %d %s %s/%s", head, a.upCode, fmtSize(a.upBytes),
+		fmtDur(hdrAt.Sub(a.upStart)), fmtDur(now.Sub(a.upStart)))
+}
+
+// labelOrDash 保证字段位置固定：没有对象标识时写 -。
+func (a *Access) labelOrDash() string {
+	if a.label == "" {
+		return "-"
+	}
+	return a.label
+}
+
+// peer 返回 upstream 行的对端：优先实际源站，其次预计源站。
+func (a *Access) peer() string {
+	if a.source != "" {
+		return a.source
+	}
+	if a.hint != "" {
+		return a.hint
+	}
+	return "-"
+}
+
+// failReason 把回源错误归成一个短词，便于 grep 与统计。
+func failReason(err error) string {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return "canceled"
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "connection refused"):
+		return "refused"
+	case strings.Contains(msg, "no such host"):
+		return "dns"
+	case strings.Contains(msg, "i/o timeout"):
+		return "timeout"
+	case strings.Contains(msg, "connection reset"):
+		return "reset"
+	case strings.Contains(msg, "EOF"):
+		return "eof"
+	}
+	return "error"
+}
+
+// clientIP 去掉 RemoteAddr 里的端口。
+func clientIP(remoteAddr string) string {
+	if host, _, err := net.SplitHostPort(remoteAddr); err == nil {
+		return host
+	}
+	return remoteAddr
+}
+
+// hostOf 把上游 URL 归约为站点名（去掉 scheme 与路径）。
+func hostOf(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	return u.Host
+}
+
+// fmtSize 把字节数写成 823B / 11.0KB / 1.6MB / 2.1GB。
+func fmtSize(n int64) string {
+	switch {
+	case n < 1<<10:
+		return strconv.FormatInt(n, 10) + "B"
+	case n < 1<<20:
+		return fmt.Sprintf("%.1fKB", float64(n)/(1<<10))
+	case n < 1<<30:
+		return fmt.Sprintf("%.1fMB", float64(n)/(1<<20))
+	default:
+		return fmt.Sprintf("%.1fGB", float64(n)/(1<<30))
+	}
+}
+
+// fmtDur 把耗时写成 0ms / 581ms / 1.3s。
+func fmtDur(d time.Duration) string {
+	if d < time.Second {
+		return strconv.FormatInt(d.Milliseconds(), 10) + "ms"
+	}
+	return fmt.Sprintf("%.1fs", d.Seconds())
+}

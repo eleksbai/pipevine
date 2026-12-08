@@ -1,0 +1,34 @@
+{
+  "mounts": [
+    {
+      "protocol": "pip",
+      "mount": "/pip/pypi/",
+      "upstreams": [
+        { "name": "official", "url": "https://pypi.org/simple/" }
+      ]
+    },
+    {
+      "protocol": "pip",
+      "mount": "/pip/pytorch/",
+      "upstreams": [
+        { "name": "official", "url": "https://download.pytorch.org/whl/" }
+      ],
+      "stale_on_error": true
+    },
+    {
+      "protocol": "apt",
+      "mount": "/apt/ubuntu/",
+      "upstreams": [
+        { "name": "official", "url": "http://archive.ubuntu.com/ubuntu/" },
+        { "name": "aliyun", "url": "http://mirrors.aliyun.com/ubuntu/" }
+      ]
+    },
+    {
+      "protocol": "apt",
+      "mount": "/apt/nvidia-cuda/",
+      "upstreams": [
+        { "name": "official", "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/" }
+      ]
+    }
+  ]
+}

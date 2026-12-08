@@ -1,0 +1,20 @@
+# Pipevine 运行参数。
+# 挂载点与上游不在这里（见仓库根 routes.json，代码不内置任何上游地址，沿用 design.md 2.2）。
+
+listen: ":6181"
+cache_dir: "./cache"
+
+# 所有挂载点共享的缓存上限；未单独配置 quota_bytes 的挂载点按数量均分。
+cache_total_bytes: 5368709120
+
+# 可变对象（pip 索引页、apt Release/Packages）的有效期。
+metadata_ttl: 5m
+# 上游失败后的冷却窗口，窗口内直接跳过该上游。
+fallback_cooldown: 30s
+# 等待上游响应头的超时（不是整体超时，大文件仍可长时间流式传输）。
+upstream_header_timeout: 30s
+# 上游传输中途长时间无字节的判定阈值。
+upstream_idle_timeout: 60s
+
+# 路由映射不在这里：挂载点与上游写在仓库根 routes.json（字段契约见 docs/routing.md）。
+# 本文件只放运行参数。
