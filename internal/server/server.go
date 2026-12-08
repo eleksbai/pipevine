@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
 	"strings"
@@ -101,7 +102,7 @@ func (s *Server) applyMounts(mounts []config.Mount) error {
 	for i := range mounts {
 		m := &mounts[i]
 
-		// 配额：显式配置优先，否则在挂载点间均分总配额。
+		// 配额：显式配置优先，否则在挂载点间均分总配额；总配额为 0 表示不限，quota=0 时不做淘汰。
 		quota := m.QuotaBytes
 		if quota <= 0 {
 			quota = s.cfg.CacheTotalBytes / n
@@ -199,16 +200,32 @@ func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(w, "reloaded %d mounts\n", len(*s.routes.Load()))
 }
 
-// serveLocal 处理不涉及挂载点的响应（落地页、重定向、404），同样记一行访问日志。
+// serveLocal 处理不涉及挂载点的响应（落地页、重定向、404、管理接口），同样记一行访问日志。
 func (s *Server) serveLocal(w http.ResponseWriter, r *http.Request, fn func(http.ResponseWriter)) {
-	a := httpx.Begin(s.log, w, r, s.slow)
+	a := httpx.Begin(s.log, w, r, s.slow, sourceOf(r.URL.EscapedPath()))
 	defer a.End()
 	fn(a.Writer())
+}
+
+// sourceOf 按路径首段判定访问日志来源：pip / apt 等协议前缀视为客户端（包管理器），
+// 其余（落地页、补斜杠重定向、未知挂载点 404、管理接口）视为浏览器。
+func sourceOf(p string) string {
+	seg, _, _ := strings.Cut(strings.TrimPrefix(p, "/"), "/")
+	switch seg {
+	case config.ProtocolPip, config.ProtocolApt:
+		return httpx.SourceClient
+	}
+	return httpx.SourceBrowser
 }
 
 // landing 输出挂载点清单与客户端接入方式。
 func (s *Server) landing(w http.ResponseWriter, r *http.Request) {
 	host := r.Host
+	// --trusted-host 只写主机名：不带端口的条目对同一主机的任意端口生效，换端口不必改客户端命令。
+	trustedHost := host
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		trustedHost = h
+	}
 	var b strings.Builder
 	b.WriteString("<!doctype html><meta charset=\"utf-8\"><title>Pipevine</title>")
 	b.WriteString("<h1>Pipevine</h1><p>包缓存服务，可用挂载点：</p><table border=1 cellpadding=6 cellspacing=0>")
@@ -221,7 +238,7 @@ func (s *Server) landing(w http.ResponseWriter, r *http.Request) {
 		var usage string
 		switch rt.mount.Protocol {
 		case config.ProtocolPip:
-			usage = "--index-url " + base + " --trusted-host " + host
+			usage = "--index-url " + base + " --trusted-host " + trustedHost
 		case config.ProtocolApt:
 			usage = "deb " + base + " noble main"
 		}

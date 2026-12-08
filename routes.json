@@ -25,9 +25,16 @@
     },
     {
       "protocol": "apt",
-      "mount": "/apt/nvidia-cuda/",
+      "mount": "/apt/nvidia-cuda-2204/",
       "upstreams": [
         { "name": "official", "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/" }
+      ]
+    },
+    {
+      "protocol": "apt",
+      "mount": "/apt/nvidia-cuda-2404/",
+      "upstreams": [
+        { "name": "official", "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/" }
       ]
     }
   ]

@@ -55,7 +55,7 @@ PyPI 与 PyTorch 走同一套逻辑，差别只在配置写法与上游自身的
 - `upstreams[].url` 缺末尾 `/` 会自动补，填的是上游**索引页根**——`https://pypi.org/simple/`、`https://download.pytorch.org/whl/`，而不是 host 根。base 只到索引页根为止，剩下的路径段成为缓存目录的 rel 层（见第 5 节）；写深一层（如 `…/whl/cu130/`）客户端 URL 更短，但 rel 层就没了，一个挂载点只能服务一个 channel。文件回源用登记表里的绝对 URL，不受 base 影响。
 - `index_ttl` 可选，是索引页的重新验证窗口。不写就**照 HTTP 的做法跟随上游响应里的 `Cache-Control`**——实测 pypi 发 `max-age=600, public`，download.pytorch.org 发 `max-age=600, public, must-revalidate`，上游没发任何新鲜度头时兜底 `5m`。显式写 `"index_ttl": "60s"` 是覆盖它，代价见第 8 节：窗口比源站自声明的小，多出来的部分基本是 304 空转。它只管索引页，wheel 落盘后不再复检。
 - `stale_on_error` 可选，是**挂载点级**的回源失败策略。不写（默认 `false`）= 上游超时 / 连不上 / 回 5xx 时如实返回 502 告知客户端异常；写 `true` 才退化为本地过期副本并回 `X-Pipevine-Cache: stale`（第 8 节）。同一份文件里各挂载点取值互不影响：pytorch 这种大轮子、弱网下容易超时的挂载点可以开，pypi 保持默认。
-- `fallback_on_not_found` 默认 false（404 不切源站），`quota_bytes` 为 0 表示按全局上限在挂载点间均分。
+- `fallback_on_not_found` 默认 false（404 不切源站），`quota_bytes` 为 0 表示跟随全局上限在挂载点间均分；全局 `cache_total_bytes` 不写即不限制，不做任何淘汰。
 
 校验是"全部错误一次报完"，带 JSON Pointer 定位，且**未知字段直接报错**，防止把 `upstream` 写成 `upstreams` 后静默失效。热加载只认 `SIGHUP` 或 `POST /admin/routes/reload`，不做文件监听——避免读到半份写坏的 JSON。
 

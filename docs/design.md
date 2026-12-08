@@ -72,7 +72,8 @@
 | `/npm/npmjs/` | `https://registry.npmjs.org/` 主；`https://registry.npmmirror.com/` 备 | `npm config set registry http://127.0.0.1:6181/npm/npmjs/` |
 | `/go/goproxy/` | `https://proxy.golang.org/` 主；`https://goproxy.cn/` 备 | `GOPROXY=http://127.0.0.1:6181/go/goproxy` |
 | `/apt/ubuntu/` | `http://archive.ubuntu.com/ubuntu/` | `deb http://127.0.0.1:6181/apt/ubuntu/ noble main` |
-| `/apt/nvidia-cuda/` | `https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/` | `deb http://127.0.0.1:6181/apt/nvidia-cuda/ /` |
+| `/apt/nvidia-cuda-2204/` | `https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/` | `deb http://127.0.0.1:6181/apt/nvidia-cuda-2204/ /` |
+| `/apt/nvidia-cuda-2404/` | `https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/` | `deb http://127.0.0.1:6181/apt/nvidia-cuda-2404/ /` |
 | docker `hub` `:8083` | `registry-1.docker.io` | `registry-mirrors: ["http://127.0.0.1:8083"]` |
 | docker `tcr` `:8084` | `<id>.tencentcloudcr.com` | `docker pull 127.0.0.1:8084/<ns>/<repo>` 或 containerd `hosts.toml` |
 
@@ -192,7 +193,7 @@
 - 多上游共用一库：缓存键不含具体上游 URL，对象元数据记录实际来源上游，同一对象不会因切上游而重复缓存
 - 可变入口（pip 索引页、npm 元数据、go `@v/list` 与 `@latest`、apt Release）走新鲜度窗口 + 条件请求；不可变对象（wheel、tarball、模块 `.zip`、`.deb`、blob）长期缓存
 - 上游异常（超时、连不上、5xx）时的行为由 `routes.json` 里**挂载点级**的 `stale_on_error` 决定：默认 `false` = 如实返回错误告知客户端；`true` = 退回本地过期副本（`X-Pipevine-Cache: stale`）。策略随挂载点走，不设全局开关
-- 容量：按最近访问时间淘汰（近似 LRU，不用 LFU），每个挂载点独立配额，超限只淘汰自身、互不影响；pip 的淘汰单位是版本目录，整体 `RemoveAll`；总容量上限可配置（初始建议对齐 proxpi 默认 5GB），未单独配置的挂载点按数量均分
+- 容量：按最近访问时间淘汰（近似 LRU，不用 LFU），每个挂载点独立配额，超限只淘汰自身、互不影响；pip 的淘汰单位是版本目录，整体 `RemoveAll`；总容量上限可配置，**默认不限（不填 `cache_total_bytes` 就不做任何淘汰）**，配了才在未单独配置的挂载点间按数量均分
 - 不跨上游去重：同一文件 / blob 出现在两个上游时各存一份，换取隔离与独立淘汰（明确接受的代价）
 - 单飞合并 + tee 流式落盘，GB 级文件不进进程堆
 - 磁盘扇出：多个慢速读者共享同一文件句柄，各自按偏移 ReadAt，不为慢读者复制数据、不阻塞快读者
@@ -248,7 +249,7 @@
 
 | 参数 | 说明 | 初始建议 |
 |---|---|---|
-| 缓存容量上限 | 淘汰总容量，各挂载点配额独立计算 | 5GB（对齐 proxpi 默认），未单独配置的挂载点均分 |
+| 缓存容量上限 | 淘汰总容量，各挂载点配额独立计算 | 默认不限（不淘汰）；配了 `cache_total_bytes` 才按挂载点均分 |
 | 单挂载点配额覆盖 | 个别挂载点的独立配额 | — |
 | npm 上游 | npmjs / npmmirror | registry.npmjs.org 主 / registry.npmmirror.com 备 |
 | go 上游 | proxy.golang.org / goproxy.cn | proxy.golang.org 主 / goproxy.cn 备 |

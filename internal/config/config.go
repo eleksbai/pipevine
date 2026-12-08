@@ -64,7 +64,8 @@ type Mount struct {
 	StaleOnError bool
 	// MetadataTTL 覆盖全局的可变对象 TTL（0 表示用全局值）。
 	MetadataTTL Duration
-	// QuotaBytes 是该分区的独立缓存配额，0 表示按挂载点均分总配额。
+	// QuotaBytes 是该分区的独立缓存配额；0 表示跟随全局上限
+	//（全局也不写则为 0 = 不限制，不做淘汰）。
 	QuotaBytes int64
 	// Bases 是解析后的上游 base，第一个为主，其余为备（有序回退）。
 	Bases []*url.URL
@@ -76,6 +77,7 @@ type Config struct {
 	// CacheDir 是缓存根目录，内部按 <协议>/<别名>/ 分区。
 	CacheDir string `yaml:"cache_dir"`
 	// CacheTotalBytes 是所有别名共享的缓存上限，未单独配置配额的别名均分。
+	// 0 表示不限制：不填就是 0，此时任何挂载点都不做配额淘汰。
 	CacheTotalBytes int64 `yaml:"cache_total_bytes"`
 	// MetadataTTL 是可变对象（pip 索引页、apt Release/Packages）的缓存有效期。
 	MetadataTTL Duration `yaml:"metadata_ttl"`
@@ -100,7 +102,7 @@ func Default() Config {
 	return Config{
 		Listen:                ":6181",
 		CacheDir:              "./cache",
-		CacheTotalBytes:       5 << 30,
+		CacheTotalBytes:       0, // 默认不限制，配了 cache_total_bytes 才淘汰
 		MetadataTTL:           Duration(5 * time.Minute),
 		FallbackCooldown:      Duration(30 * time.Second),
 		UpstreamHeaderTimeout: Duration(30 * time.Second),
@@ -156,8 +158,8 @@ func (c *Config) normalizeRuntime() error {
 	if c.CacheDir == "" {
 		return fmt.Errorf("cache_dir 不能为空")
 	}
-	if c.CacheTotalBytes <= 0 {
-		c.CacheTotalBytes = 5 << 30
+	if c.CacheTotalBytes < 0 {
+		return fmt.Errorf("cache_total_bytes 不能为负（不写或写 0 表示不限制）")
 	}
 	if c.MetadataTTL <= 0 {
 		c.MetadataTTL = Duration(5 * time.Minute)
@@ -181,10 +183,14 @@ func (c *Config) normalizeRuntime() error {
 	return nil
 }
 
-// Quota 计算该挂载点的缓存配额：显式配置优先，否则按总容量在挂载点间均分。
+// Quota 计算该挂载点的缓存配额：显式配置优先；全局上限为 0 表示不限制
+// （返回 0，不做任何淘汰），否则按总容量在挂载点间均分。
 func (c *Config) Quota(m *Mount) int64 {
 	if m.QuotaBytes > 0 {
 		return m.QuotaBytes
+	}
+	if c.CacheTotalBytes <= 0 {
+		return 0
 	}
 	n := int64(len(c.Mounts))
 	if n == 0 {

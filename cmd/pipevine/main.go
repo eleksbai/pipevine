@@ -9,9 +9,13 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"sort"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -97,10 +101,19 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// 先绑定再打印地址：端口被占时直接失败，打印出来的地址一定是真实在监听的。
+	ln, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return err
+	}
+	log.Info(fmt.Sprintf("listening on %s (cache %s)", cfg.Listen, cfg.CacheDir))
+	for _, u := range networkURLs(ln.Addr()) {
+		log.Info("Network " + u)
+	}
+
 	errCh := make(chan error, 1)
 	go func() {
-		log.Info(fmt.Sprintf("listening on %s (cache %s)", cfg.Listen, cfg.CacheDir))
-		if lerr := httpSrv.ListenAndServe(); lerr != nil && !errors.Is(lerr, http.ErrServerClosed) {
+		if lerr := httpSrv.Serve(ln); lerr != nil && !errors.Is(lerr, http.ErrServerClosed) {
 			errCh <- lerr
 			return
 		}
@@ -124,12 +137,71 @@ func run() error {
 	return nil
 }
 
+// networkURLs 给出监听地址对应的客户端可访问地址。
+//
+// 监听通配地址（:6181、0.0.0.0:6181、[::]:6181）时展开为本机各网卡的
+// IPv4 地址；监听具体地址时只给这一个。
+func networkURLs(addr net.Addr) []string {
+	tcp, ok := addr.(*net.TCPAddr)
+	if !ok {
+		return nil
+	}
+	port := strconv.Itoa(tcp.Port)
+	if !tcp.IP.IsUnspecified() {
+		return []string{"http://" + net.JoinHostPort(tcp.IP.String(), port)}
+	}
+
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil
+	}
+	urls := make([]string, 0, len(ifaces))
+	for _, ifi := range ifaces {
+		if ifi.Flags&net.FlagUp == 0 || ifi.Flags&net.FlagLoopback != 0 || virtualIface(ifi.Name) {
+			continue
+		}
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			return nil
+		}
+		for _, a := range addrs {
+			ipnet, ok := a.(*net.IPNet)
+			if !ok {
+				continue
+			}
+			ip4 := ipnet.IP.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
+				continue
+			}
+			urls = append(urls, "http://"+net.JoinHostPort(ip4.String(), port))
+		}
+	}
+	sort.Strings(urls)
+	return urls
+}
+
+// virtualIface 判断是否为容器 / 虚拟机的网桥与隧道接口。
+//
+// 这些地址（172.17.0.1 之类）其它机器连不上，列出来只会淹没真正的局域网地址。
+func virtualIface(name string) bool {
+	for _, prefix := range []string{"docker", "br-", "veth", "virbr", "cni", "flannel", "tun", "tap"} {
+		if strings.HasPrefix(name, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // dumpConfig 输出解析后的挂载点，便于改配置后干跑校验。
 func dumpConfig(cfg *config.Config) {
 	fmt.Printf("listen: %s\n", cfg.Listen)
 	fmt.Printf("routes: %s\n", cfg.RoutesPath)
 	fmt.Printf("cache_dir: %s\n", cfg.CacheDir)
-	fmt.Printf("cache_total: %d MiB\n", cfg.CacheTotalBytes>>20)
+	if cfg.CacheTotalBytes > 0 {
+		fmt.Printf("cache_total: %d MiB\n", cfg.CacheTotalBytes>>20)
+	} else {
+		fmt.Printf("cache_total: 不限（不做配额淘汰）\n")
+	}
 	fmt.Printf("metadata_ttl: %s\n", cfg.MetadataTTL.Duration())
 	fmt.Printf("fallback_cooldown: %s\n", cfg.FallbackCooldown.Duration())
 	fmt.Printf("upstream_header_timeout: %s\n", cfg.UpstreamHeaderTimeout.Duration())

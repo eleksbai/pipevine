@@ -77,12 +77,12 @@ YAML 不适合机器写回（注释、缩进、块标量会丢），所以把映
 | 字段 | 类型 | 必填 | 默认 | 约束 |
 |---|---|---|---|---|
 | `protocol` | string | 是 | — | `pip` / `apt`（其余协议未实现）；决定路径解析与落盘规则，**不参与拼目录** |
-| `mount` | string | 是 | — | 以 `/` 开头和结尾，只允许一个结尾斜杠，字符集 `[A-Za-z0-9._/-]`，全局唯一；**同时是缓存库目录名**（`/pip/pypi/` → `<cache_dir>/pip/pypi/`），改 `mount` 等于换库 |
+| `mount` | string | 是 | — | 以 `/` 开头和结尾，只允许一个结尾斜杠，字符集 `[A-Za-z0-9._/-]`，全局唯一；**同时是缓存库目录名**（`/pip/pypi/` → `<cache_dir>/pip/pypi/`），改 `mount` 等于换库。命名跟随上游是否按版本分仓：上游 URL 里含版本目录（NVIDIA `…/ubuntu2204/x86_64/`）时 `mount` 必须带同一个版本后缀（`/apt/nvidia-cuda-2204/`）；上游不按版本分仓（`archive.ubuntu.com/ubuntu/`、`pypi.org/simple/`、`download.pytorch.org/whl/`）时 `mount` 不带版本，版本由客户端 URL 的 rel 段表达（`dists/noble`、`cu130`） |
 | `upstreams` | array | 是 | — | 至少一项；顺序即优先级 |
 | `index_ttl` | string | 否 | 跟随上游 | `60s` / `5m` 写法，仅管该挂载点的**索引页**复验窗口；不写则按上游响应的 `Cache-Control` 判定新鲜度，上游没发头时兜底 `5m`（见 index-url-simple.md 第 8 节） |
 | `stale_on_error` | bool | 否 | `false` | 上游超时 / 连不上 / 回 5xx 时怎么办：`false` 如实返回 502 告知客户端异常，`true` 退化为本地过期副本并回 `X-Pipevine-Cache: stale`。**按挂载点取值**，不同挂载点可不同（pypi 不给旧数据、pytorch 给），见 index-url-simple.md 第 8 节 |
 | `fallback_on_not_found` | bool | 否 | `false` | 为 true 时 404/410 也切下一个源站（go 语义；pip/apt 保持 false） |
-| `quota_bytes` | int | 否 | 0 | 0 表示按 `cache_total_bytes` 在挂载点间均分 |
+| `quota_bytes` | int | 否 | 0 | 0 表示跟随全局上限（`cache_total_bytes`，在挂载点间均分）；全局也不写表示不限制，此时该挂载点不做配额淘汰。只有显式写值才启用淘汰 |
 
 ### 4.3 upstreams[]
 
@@ -165,13 +165,11 @@ routes.json: mounts[3].upstreams: 至少需要一个上游
 - 旧缓存目录不迁移、不改名：`mount` 或上游 `name` 变了就是新目录，旧目录留给人处理。
 - 迁移后的 `config.yaml` 只保留运行参数（`listen`、`cache_dir`、`cache_total_bytes`、各超时、日志带宽）。
 
-## 11. 当前配置：四个挂载点
+## 11. 当前配置：五个挂载点
 
 实际映射只写在仓库根的 [`routes.json`](../routes.json)，本文不再重复其内容，避免文档与配置两份漂移。
 
-四份挂载点与 `config.yaml` 里的旧 `mounts` 段逐一对应，但 pip 的 base 已从 host 根改到**索引页根**，客户端 URL 因此少一段（不再是目标等价，迁移时需同步改客户端 index-url）；apt 的 base 仍是仓库根（`deb` URI 就是它），只有 pip 因索引页协议而写到索引页根。
-
-`config.yaml` 的 `mounts` 是迁移前的旧副本：在 `internal/config/routes.go` 落地前，运行时仍读它；落地后按第 10 节处理，两者并存时以 `routes.json` 为准。
+五个挂载点：pip 两个（`/pip/pypi/`、`/pip/pytorch/`），apt 三个（`/apt/ubuntu/`，以及 22.04 的 `/apt/nvidia-cuda-2204/` 与 24.04 的 `/apt/nvidia-cuda-2404/`，两套 CUDA 包不能混用）。pip 的 base 写到**索引页根**，客户端 URL 因此不含 `simple/`、`whl/`；apt 的 base 仍是仓库根（`deb` URI 就是它）。
 
 ## 12. 落地位置
 

@@ -31,12 +31,12 @@ go build -o pipevine ./cmd/pipevine
 
 ## 启动脚本
 
-`./pipevine.sh` 编译并前台启动，参数写死在脚本顶部：
+`./run.sh` 编译并前台启动，参数写死在脚本顶部：
 
 ```bash
-./pipevine.sh        # 默认：先编译，再前台启动（最新代码）
-./pipevine.sh build  # 只编译
-./pipevine.sh run    # 只启动，不编译
+./run.sh        # 默认：先编译，再前台启动（最新代码）
+./run.sh build  # 只编译
+./run.sh run    # 只启动，不编译
 ```
 
 启动前会打印一行完整命令，照着这行就能手工复现：
@@ -46,6 +46,42 @@ go build -o pipevine ./cmd/pipevine
 ```
 
 前台运行，Ctrl-C 退出（服务端会做优雅关闭）；脚本会先切到仓库根，所以 `./cache` 等相对路径总落在仓库内。
+
+## Docker 部署
+
+镜像只做打包：本机编译出静态二进制，再复制进 alpine，不在容器里跑 go 编译。
+
+```bash
+./build.sh                      # 编译 + 打 pipevine:当天日期 与 pipevine:latest
+docker run -d --name pipevine -p 6181:6181 \
+  -v "$PWD/config.yaml:/app/config.yaml:ro" \
+  -v "$PWD/routes.json:/app/routes.json:ro" \
+  -v pipevine-cache:/app/cache \
+  --restart unless-stopped \
+  --log-opt max-size=20m --log-opt max-file=3 \
+  pipevine:latest
+```
+
+不用脚本时的等价两步：
+
+```bash
+./run.sh build               # 产物 ./pipevine，已带 CGO_ENABLED=0
+docker build -t pipevine:latest .
+```
+
+- `./build.sh` 默认打两个 tag：`pipevine:当天日期`（如 `pipevine:2026.12.08`）与 `pipevine:latest`；传参 `./build.sh <tag>` 就打指定 tag + `pipevine:latest`。它先调 `./run.sh build` 再 `docker build`。
+
+- 先有 `./pipevine`：`docker build` 只是把它和两份配置打进 alpine，忘了编译会 COPY 失败。
+- 必须静态链接：`./run.sh build` 已带 `CGO_ENABLED=0`；手工 `go build` 时别漏，否则编出动态链接 glibc 的版本，进 alpine 会报 `no such file or directory`。
+- 给 arm64 机器打包就 `GOARCH=arm64` 编译，不需要 buildx。
+- 镜像里带一份 `config.yaml` 与 `routes.json` 作默认值，`-v` 挂载即覆盖（不挂载也能用镜像内那两份）。注意镜像内路由是构建时的快照：改上游要么重新编译（`docker build` 前后会换掉二进制层）再 build，要么用挂载的文件 —— 改完 `docker kill -s HUP pipevine`（或 `curl -X POST http://127.0.0.1:6181/admin/routes/reload`）热重载。
+- `cache_dir` 是相对路径（`./cache`），容器内即 `/app/cache`，正好对应缓存卷；若在挂载的配置里改成绝对路径，卷要改挂到那个路径。
+- 容器内以 root 运行，bind mount 宿主机目录不需要 chown。
+- 换配置文件：`docker run ... pipevine:latest -config /data/config.yaml` 覆盖 CMD；只换路由文件用 `-e PIPEVINE_ROUTES=/data/routes.json`。
+- 日志走 stdout（json-file 限 20MB × 3），`docker logs -f pipevine` 查看；管道/文件输出不带颜色，只有 `docker run -it` 直连终端时 WARN 黄 / ERROR 红。
+- 镜像内定义 HEALTHCHECK（wget 打 `127.0.0.1:6181/` 落地页，30s 一次），`docker ps` 能看到 healthy；改了 `listen` 端口要同步改它。
+- 镜像只装 `ca-certificates`，没有 tzdata：容器内日志时间戳是 UTC，要北京时间就自己加 `TZ` 并装 `tzdata`。
+- 基础镜像写死在 Dockerfile 里（单阶段 `alpine:3.24`，容器里不含 go 工具链），不提供 `--build-arg`；拉不到 docker.io 时先从 mirror 拉再 `docker tag <mirror>/library/alpine:3.24 alpine:3.24`，或直接改那行 `FROM` 的前缀。
 
 ## 客户端接入
 
@@ -58,11 +94,12 @@ uv pip install --trusted-host 127.0.0.1  --index-url http://127.0.0.1:6181/pip/p
 # apt —— Ubuntu
 deb http://127.0.0.1:6181/apt/ubuntu/ noble main universe
 
-# apt —— NVIDIA CUDA（仓库根有平铺的 Packages，无 dists/）
-deb http://127.0.0.1:6181/apt/nvidia-cuda/ /
+# apt —— NVIDIA CUDA（仓库根有平铺的 Packages，无 dists/；22.04 与 24.04 分两个挂载点，不能混用）
+deb http://127.0.0.1:6181/apt/nvidia-cuda-2204/ /
+deb http://127.0.0.1:6181/apt/nvidia-cuda-2404/ /
 ```
 
-示例统一写 `127.0.0.1`（本机访问）；其它机器接入时换成本机在局域网里的地址，如 `192.168.1.10:6181`。
+示例统一写 `127.0.0.1`（本机访问）；其它机器接入时换成本机在局域网里的地址，如 `192.168.1.10:6181`。`--index-url` 必须带端口，`--trusted-host` 只写主机名（`127.0.0.1`）：pip 对不带端口的条目匹配该主机的任意端口，改 `listen` 端口后客户端命令不用跟着改。
 
 挂载点与上游的对应关系全部写在仓库根的 [`routes.json`](routes.json)，代码不内置任何上游地址；`config.yaml` 只留运行参数，代码不读 yaml 里的 `mounts`（旧段直接删，见 AGENTS.md）。每个挂载点可配有序多上游（主 + 备），连接失败 / 超时 / 5xx / 429 自动切下一个并进入冷却窗口。字段契约见 [docs/routing.md](docs/routing.md)。
 
@@ -71,14 +108,14 @@ deb http://127.0.0.1:6181/apt/nvidia-cuda/ /
 ## 形态与行为
 
 - 单二进制、单进程；Go 标准库 + `yaml.v3`，无其他依赖
-- 缓存按 `<cache-root>/<协议>/<别名>/` 分库，别名独立配额，超限按最近访问时间淘汰（目标态：库目录改为 `<cache_dir>/<mount>/`，其下 rel 层 / `包名@版本` / 上游名，淘汰以版本目录为单位）
+- 缓存按 `<cache-root>/<协议>/<别名>/` 分库，别名独立配额，超限按最近访问时间淘汰；`cache_total_bytes` 不写（或 0）= 不限、不做淘汰，显式配了上限才启用（目标态：库目录改为 `<cache_dir>/<mount>/`，其下 rel 层 / `包名@版本` / 上游名，淘汰以版本目录为单位）
 - 弱网友好：请求到达即开始回源，边下载边发送，同时写临时文件，完成后原子 rename 入缓存
 - 同一对象并发请求单飞合并，共享同一条上游下载；慢读者各自按偏移读，不拖慢快读者
 - 客户端中途断开后，后台仍把对象下载完并入缓存（下次直接命中）
 - pip 文件路径只允许命中索引页登记过的映射表，未登记一律 404，不信任客户端拼接的 URL（目标态：边界只卡回源不卡命中，文件清单不再落盘，见 [docs/cache.md](docs/cache.md)）
 - apt 的可变对象（InRelease / Release / Packages…）走 TTL + 条件请求（304 只刷新 TTL），`by-hash` 与 `.deb` 视为不可变长期缓存
 - 只读数据面，无鉴权（按设计仅限内网）
-- 访问日志（字段化，格式见 [docs/logging.md](docs/logging.md)）：`<来源> <对端> <事件> <包@版本> <路径> [<缓存状态>] [<状态码> <字节数> <耗时>]`。miss 记两行（`REQ` 进来就打、`END` 收尾），命中超过慢阈值（默认 400KB，由 `PIPEVINE_BANDWIDTH` 推导）也记两行，否则一行 `END`；HEAD 只有一行。索引页写 `six@*`，文件页写 `six@1.5.0`；有回源才有成对的 `upstream` 行（耗时拆 `头/尾` 两段，失败写 `failed <原因>`）。终端下级别标签带颜色（`WARN` 黄、`ERROR` 红），输出重定向到文件或管道时自动关色；超长路径压成「前 32 字节`......`文件名」。
+- 访问日志（字段化，格式见 [docs/logging.md](docs/logging.md)）：`<来源> <对端> <事件> <包@版本> <路径> [<缓存状态>] [<状态码> <字节数> <耗时>]`。miss 记两行（`REQ` 进来就打、`END` 收尾），命中超过慢阈值（默认 400KB，由 `PIPEVINE_BANDWIDTH` 推导）也记两行，否则一行 `END`；HEAD 只有一行。索引页写 `six@*`，文件页写 `six@1.5.0`；来源按路径首段判定：`pip` / `apt` 协议前缀记 `client`，其余（落地页、重定向、404、管理接口）记 `browser`，`browser` 只在进入时打一行 `REQ`、没有 `END`；有回源才有成对的 `upstream` 行（耗时拆 `头/尾` 两段，失败写 `failed <原因>`）。终端下级别标签带颜色（`WARN` 黄、`ERROR` 红），输出重定向到文件或管道时自动关色；超长路径压成「前 32 字节`......`文件名」。
 
 ## 目录
 

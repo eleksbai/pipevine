@@ -19,8 +19,13 @@ import (
 //
 //	client 127.0.0.1 REQ six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl miss
 //	client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl miss 200 11.0KB 88ms
+//	browser 127.0.0.1 REQ - /
 //	upstream pypi.org REQ six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl
 //	upstream pypi.org END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl 200 11.0KB 21ms/24ms
+//
+// 来源按请求路径首段判定：pip、apt 等协议前缀记 client（包管理器），
+// 其余（落地页、补斜杠重定向、未知挂载点 404、管理接口）记 browser。
+// browser 没有缓存判定与回源，进来打一行就够了，End 不再补 END。
 //
 // 行数由场景决定（见 logging.md）：miss / stale 一律两行（REQ 立即打），
 // hit 只有超过慢阈值才多一行 REQ，HEAD 透传只有一行 END；
@@ -40,6 +45,7 @@ type Access struct {
 	start time.Time
 	slow  int64 // 慢阈值（字节）：超过才为 hit 多打一行 REQ
 
+	src   string // 来源：client（协议前缀）或 browser（其余）
 	label string // 对象标识，如 six@1.16.0 / six@*
 	state string // hit / miss / stale / bypass
 	head  bool   // HEAD 无正文，命中一律不打 REQ
@@ -58,10 +64,18 @@ type Access struct {
 	ended bool
 }
 
+// 访问日志的来源取值：路径首段是协议（pip / apt）的请求记 client，其余记 browser。
+const (
+	SourceClient  = "client"
+	SourceBrowser = "browser"
+)
+
 // Begin 为一个请求创建访问记录；w 由返回值的 Writer 替换使用。
+// src 是日志来源（SourceClient / SourceBrowser），由调用方按路径首段判定；
+// browser 进来就打一行，End 不再补 END。
 // slowBytes 是慢阈值，0 表示不区分快慢（命中一律单行）。
-func Begin(log *slog.Logger, w http.ResponseWriter, r *http.Request, slowBytes int64) *Access {
-	return &Access{
+func Begin(log *slog.Logger, w http.ResponseWriter, r *http.Request, slowBytes int64, src string) *Access {
+	a := &Access{
 		log:   log,
 		rec:   NewRecorder(w),
 		ip:    clientIP(r.RemoteAddr),
@@ -69,7 +83,12 @@ func Begin(log *slog.Logger, w http.ResponseWriter, r *http.Request, slowBytes i
 		start: time.Now(),
 		slow:  slowBytes,
 		head:  r.Method == http.MethodHead,
+		src:   src,
 	}
+	if src == SourceBrowser {
+		a.log.Info(fmt.Sprintf("%s %s REQ - %s", a.src, a.ip, a.uri))
+	}
+	return a
 }
 
 // Writer 返回统计用 writer。
@@ -90,8 +109,8 @@ func (a *Access) Hit(source string, size int64) {
 		return
 	}
 	a.reqSent = true
-	a.log.Info(fmt.Sprintf("client %s REQ %s %s hit %s",
-		a.ip, a.labelOrDash(), a.uri, fmtSize(size)))
+	a.log.Info(fmt.Sprintf("%s %s REQ %s %s hit %s",
+		a.src, a.ip, a.labelOrDash(), a.uri, fmtSize(size)))
 }
 
 // Bypass 标记本次透传（HEAD / 条件请求），只有一行 END，不打断点判定。
@@ -117,7 +136,7 @@ func (a *Access) Upstream(hint string) {
 	}
 	if !a.reqSent && a.state == "miss" {
 		a.reqSent = true
-		a.log.Info(fmt.Sprintf("client %s REQ %s %s miss", a.ip, a.labelOrDash(), a.uri))
+		a.log.Info(fmt.Sprintf("%s %s REQ %s %s miss", a.src, a.ip, a.labelOrDash(), a.uri))
 	}
 	a.log.Info(fmt.Sprintf("upstream %s REQ %s %s", a.peer(), a.labelOrDash(), a.uri))
 }
@@ -159,6 +178,10 @@ func (a *Access) End() {
 		return
 	}
 	a.ended = true
+	// browser 只有进来那一行，没有 REQ/END 配对，收尾时不再打 END。
+	if a.src == SourceBrowser {
+		return
+	}
 	now := time.Now()
 
 	if a.upSent {
@@ -173,8 +196,8 @@ func (a *Access) End() {
 		state = "-"
 	}
 
-	a.log.Info(fmt.Sprintf("client %s END %s %s %s %d %s %s",
-		a.ip, a.labelOrDash(), a.uri, state,
+	a.log.Info(fmt.Sprintf("%s %s END %s %s %s %d %s %s",
+		a.src, a.ip, a.labelOrDash(), a.uri, state,
 		a.rec.Status(), fmtSize(a.rec.Bytes()), fmtDur(now.Sub(a.start))))
 }
 

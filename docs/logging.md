@@ -12,15 +12,24 @@
 
 | 字段 | 取值 | 说明 |
 |---|---|---|
-| 来源 | `client` / `upstream` | 客户端→本服务，或本服务→源站 |
-| 对端 | 客户端 IP / 源站域名 | client 行是客户端地址，upstream 行是本次命中的上游 |
-| 事件 | `REQ` / `END` | 失败也用 `END`，原因由后面字段表达 |
+| 来源 | `client` / `browser` / `upstream` | 按路径首段判定：首段是协议名（`pip`、`apt`）记 `client`（包管理器）；其余记 `browser`；`upstream` 是本服务→源站 |
+| 对端 | 客户端 IP / 源站域名 | client / browser 行是客户端地址，upstream 行是本次命中的上游 |
+| 事件 | `REQ` / `END` | 失败也用 `END`，原因由后面字段表达；`browser` 行只有 `REQ` |
 | 包@版本 | `numpy@2.3.1` / `numpy@*` / `-` | 索引页无版本写 `@*`；识别不出包名（落地页、未登记文件、apt 文件）写 `-`；同一次请求所有行相同，靠它配对 |
 | 路径 | `/pip/pypi/six/` / `/pip/pytorch/packages/49/d3/b844......typing_extensions-4.16.0-py3-none-any.whl` | 客户端请求的完整 URI；超过 32 字节时压成「前 32 字节`......`最后一段」，见下文「长路径压缩」 |
-| 缓存状态 | `hit` / `miss` / `stale` / `bypass` / `-` | 仅 client 行有；`stale` 只在该挂载点配了 `stale_on_error: true` 且回源失败时出现，默认策略下失败记 `miss` + 502；`-` 表示这次请求没走到缓存判定（非法路径、未登记文件、落地页） |
+| 缓存状态 | `hit` / `miss` / `stale` / `bypass` / `-` | 仅 `client` 行有；`stale` 只在该挂载点配了 `stale_on_error: true` 且回源失败时出现，默认策略下失败记 `miss` + 502；`-` 表示这次请求没走到缓存判定（非法路径、未登记文件） |
 | 耗时 | `114ms` / `9.8s` / `337ms/114.6s` | `REQ` 行不打印；upstream 行写两段 |
 
 源站只在 `upstream` 行的对端字段出现一次，`client` 行不再末尾括注——路径本身能看出是 pip 还是 apt，具体走了哪台上游看同一时刻的 `upstream` 行。
+
+`browser` 是浏览器、探活、管理接口这类不进缓存的访问（落地页、补斜杠重定向、未知挂载点 404、`/admin/routes/reload`）：进来就打一行 `REQ`，到路径字段结束，不打 `END`，也不带缓存状态与耗时：
+
+```shell
+browser 127.0.0.1 REQ - /
+browser 127.0.0.1 REQ - /admin/routes/reload
+```
+
+判定只看路径首段，与 `routes.json` 当前内容无关：`/pip/pypi`（缺末尾斜杠）首段是 `pip`，也算 `client`，不因它最后走重定向而变成 `browser`。
 
 ### 级别颜色
 
@@ -36,7 +45,7 @@
 - 路径长度 ≤ `32 + 6 + len(最后一段)` 时原样打印，索引页、落地页、短文件路径都不受影响。
 - 超过时压成 `前 32 字节` + `......`（六个点）+ `最后一段`（文件名）；最后一段超过 32 字节时整行还会更长，仍按此规则不截断文件名。
 - 末尾是 `/` 的路径取上一段当最后一段（如 `/pip/pypi/charset-normalizer/`），不会出现省略号后面空着。
-- 压缩在请求进入时做一次，同一次请求的 `client` / `upstream` 各行用同一个压缩结果，仍可按路径配对。
+- 压缩在请求进入时做一次，同一次请求的 `client` / `browser` / `upstream` 各行用同一个压缩结果，仍可按路径配对。
 
 ```shell
 # 原文 133 字节，压完 32 + 6 + 41 = 79 字节
@@ -142,6 +151,7 @@ client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl mi
 3. 时间语义固定：client 的耗时从收到请求算到最后一个字节发出；upstream 的 `a/b` 分别到响应头、到正文收完并落盘。
 4. 字节数 = 实际收发的正文字节，client 行是发给客户端的，upstream 行是从上游读入的。
 5. 源站只出现在 `upstream` 行的对端字段，`client` 行不重复括注。
+6. `browser` 只有进入时一行 `REQ`，没有 `END`、没有缓存状态与耗时；哪些请求算 `browser` 只看路径首段是否是协议名（`pip`、`apt`）。
 
 ## 实现位置
 
@@ -152,6 +162,7 @@ client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl mi
 | `internal/pip/handler.go` | 四个调用点：`serveIndex` / `serveFile` / `proxyHead` / `proxyHeadURL` |
 | `internal/pip/label.go` | 索引页产出补 `@*`（文件页已是 `name@version`） |
 | `internal/apt/handler.go` | 对齐同一套行格式 |
+| `internal/server/server.go` | `sourceOf`：按路径首段判定来源（`pip` / `apt` → `client`，其余 → `browser`），未见挂载点的响应走 `serveLocal` |
 | `internal/config/config.go` | 解析 `PIPEVINE_BANDWIDTH`（默认 `200KB`），算出慢阈值 |
 
 以上已落地：格式与场景判定在 `internal/httpx/access.go`，带宽在 `internal/config/config.go` 解析（写错单位启动即报错），启动时打印生效值（`下行带宽 200KB/s 慢阈值 400KB`）；apt 已换到同一套行格式。

@@ -47,7 +47,7 @@ func New(m *config.Mount, a *cache.Alias, pool *upstream.Pool, dl *fetch.Downloa
 
 // ServeHTTP 实现 http.Handler。
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	a := httpx.Begin(h.log, w, r, h.slow)
+	a := httpx.Begin(h.log, w, r, h.slow, httpx.SourceClient)
 	defer a.End()
 	w = a.Writer()
 

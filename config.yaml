@@ -5,7 +5,8 @@ listen: ":6181"
 cache_dir: "./cache"
 
 # 所有挂载点共享的缓存上限；未单独配置 quota_bytes 的挂载点按数量均分。
-cache_total_bytes: 5368709120
+# 不写（或写 0）表示不限制：不做配额淘汰，磁盘占用交给人管。
+# cache_total_bytes: 21474836480
 
 # 可变对象（pip 索引页、apt Release/Packages）的有效期。
 metadata_ttl: 5m
