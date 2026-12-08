@@ -10,6 +10,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -17,9 +18,30 @@ import (
 
 const timeLayout = "2006-01-02 15:04:05.000"
 
+// ANSI 颜色：只给级别标签上色，行内容保持纯文本，便于 grep / awk。
+const (
+	ansiYellow = "\x1b[33m"
+	ansiRed    = "\x1b[31m"
+	ansiReset  = "\x1b[0m"
+)
+
 // New 返回写入 w 的日志器；level 以下不输出。
+// w 是终端时级别标签带颜色（WARN 黄、ERROR 红）；重定向到文件或管道时不着色。
 func New(w io.Writer, level slog.Level) *slog.Logger {
-	return slog.New(&Handler{mu: &sync.Mutex{}, w: w, level: level})
+	return slog.New(&Handler{mu: &sync.Mutex{}, w: w, level: level, color: isTerminal(w)})
+}
+
+// isTerminal 判断 w 是否字符设备：终端返回 true，文件、管道、socket 一律 false。
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return st.Mode()&os.ModeCharDevice != 0
 }
 
 // Handler 是 slog.Handler 的紧凑实现。
@@ -27,6 +49,7 @@ type Handler struct {
 	mu    *sync.Mutex
 	w     io.Writer
 	level slog.Level
+	color bool // 输出是终端时给级别标签上色
 
 	attrs []slog.Attr
 	group string
@@ -56,7 +79,7 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 	var b strings.Builder
 	b.WriteString(r.Time.Format(timeLayout))
 	b.WriteByte(' ')
-	b.WriteString(levelTag(r.Level))
+	b.WriteString(levelTag(r.Level, h.color))
 	b.WriteByte(' ')
 	b.WriteString(r.Message)
 
@@ -75,17 +98,22 @@ func (h *Handler) Handle(_ context.Context, r slog.Record) error {
 	return err
 }
 
-func levelTag(l slog.Level) string {
+// levelTag 返回定宽 5 字符的级别标签；color 时 WARN 黄、ERROR 红，其余保持本色。
+func levelTag(l slog.Level, color bool) string {
+	tag, code := "DEBUG", ""
 	switch {
 	case l < slog.LevelInfo:
-		return "DEBUG"
 	case l < slog.LevelWarn:
-		return "INFO "
+		tag = "INFO "
 	case l < slog.LevelError:
-		return "WARN "
+		tag, code = "WARN ", ansiYellow
 	default:
-		return "ERROR"
+		tag, code = "ERROR", ansiRed
 	}
+	if !color || code == "" {
+		return tag
+	}
+	return code + tag + ansiReset
 }
 
 // writeAttr 把字段追加为 " k=v"；空值跳过，含空白或引号时加引号。

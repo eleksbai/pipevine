@@ -26,6 +26,9 @@ import (
 // hit 只有超过慢阈值才多一行 REQ，HEAD 透传只有一行 END；
 // 回源才会有 upstream 行，天然成对。
 //
+// 路径超过 32 字节时压成「前 32 字节......文件名」，同一请求所有行用同一个压缩结果，
+// 便于按路径配对，也避免哈希分片目录把一行日志撑到几百字节。
+//
 // 调用方在入口 Begin 并 defer End；命中本地调 Hit，准备回源调 Upstream，
 // 拿到上游响应头后调 SetSource + UpstreamResponse，回源失败调 Fail。
 type Access struct {
@@ -62,7 +65,7 @@ func Begin(log *slog.Logger, w http.ResponseWriter, r *http.Request, slowBytes i
 		log:   log,
 		rec:   NewRecorder(w),
 		ip:    clientIP(r.RemoteAddr),
-		uri:   r.URL.RequestURI(),
+		uri:   shortURI(r.URL.RequestURI()),
 		start: time.Now(),
 		slow:  slowBytes,
 		head:  r.Method == http.MethodHead,
@@ -255,6 +258,26 @@ func hostOf(raw string) string {
 		return raw
 	}
 	return u.Host
+}
+
+const (
+	uriHead = 32       // 压缩时保留的路径前缀字节数
+	uriGap  = "......" // 前缀与文件名之间的省略号
+)
+
+// shortURI 把超长路径压成「前 32 字节......文件名」。
+// 压完不比原文短就原样返回，短路径（含索引页、落地页）不受影响；
+// 末尾是 / 时取上一段当文件名，保证省略号后面仍有可读的对象名。
+func shortURI(uri string) string {
+	p := strings.TrimSuffix(uri, "/")
+	tail := p
+	if i := strings.LastIndexByte(p, '/'); i >= 0 {
+		tail = p[i+1:]
+	}
+	if len(uri) <= uriHead+len(uriGap)+len(tail) {
+		return uri
+	}
+	return uri[:uriHead] + uriGap + tail
 }
 
 // fmtSize 把字节数写成 823B / 11.0KB / 1.6MB / 2.1GB。

@@ -78,7 +78,7 @@ deb http://127.0.0.1:6181/apt/nvidia-cuda/ /
 - pip 文件路径只允许命中索引页登记过的映射表，未登记一律 404，不信任客户端拼接的 URL（目标态：边界只卡回源不卡命中，文件清单不再落盘，见 [docs/cache.md](docs/cache.md)）
 - apt 的可变对象（InRelease / Release / Packages…）走 TTL + 条件请求（304 只刷新 TTL），`by-hash` 与 `.deb` 视为不可变长期缓存
 - 只读数据面，无鉴权（按设计仅限内网）
-- 访问日志（字段化，格式见 [docs/logging.md](docs/logging.md)）：`<来源> <对端> <事件> <包@版本> <路径> [<缓存状态>] [<状态码> <字节数> <耗时>]`。miss 记两行（`REQ` 进来就打、`END` 收尾），命中超过慢阈值（默认 400KB，由 `PIPEVINE_BANDWIDTH` 推导）也记两行，否则一行 `END`；HEAD 只有一行。索引页写 `six@*`，文件页写 `six@1.5.0`；有回源才有成对的 `upstream` 行（耗时拆 `头/尾` 两段，失败写 `failed <原因>`）
+- 访问日志（字段化，格式见 [docs/logging.md](docs/logging.md)）：`<来源> <对端> <事件> <包@版本> <路径> [<缓存状态>] [<状态码> <字节数> <耗时>]`。miss 记两行（`REQ` 进来就打、`END` 收尾），命中超过慢阈值（默认 400KB，由 `PIPEVINE_BANDWIDTH` 推导）也记两行，否则一行 `END`；HEAD 只有一行。索引页写 `six@*`，文件页写 `six@1.5.0`；有回源才有成对的 `upstream` 行（耗时拆 `头/尾` 两段，失败写 `failed <原因>`）。终端下级别标签带颜色（`WARN` 黄、`ERROR` 红），输出重定向到文件或管道时自动关色；超长路径压成「前 32 字节`......`文件名」。
 
 ## 目录
 

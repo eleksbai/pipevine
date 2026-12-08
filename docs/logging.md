@@ -16,10 +16,32 @@
 | 对端 | 客户端 IP / 源站域名 | client 行是客户端地址，upstream 行是本次命中的上游 |
 | 事件 | `REQ` / `END` | 失败也用 `END`，原因由后面字段表达 |
 | 包@版本 | `numpy@2.3.1` / `numpy@*` / `-` | 索引页无版本写 `@*`；识别不出包名（落地页、未登记文件、apt 文件）写 `-`；同一次请求所有行相同，靠它配对 |
+| 路径 | `/pip/pypi/six/` / `/pip/pytorch/packages/49/d3/b844......typing_extensions-4.16.0-py3-none-any.whl` | 客户端请求的完整 URI；超过 32 字节时压成「前 32 字节`......`最后一段」，见下文「长路径压缩」 |
 | 缓存状态 | `hit` / `miss` / `stale` / `bypass` / `-` | 仅 client 行有；`stale` 只在该挂载点配了 `stale_on_error: true` 且回源失败时出现，默认策略下失败记 `miss` + 502；`-` 表示这次请求没走到缓存判定（非法路径、未登记文件、落地页） |
 | 耗时 | `114ms` / `9.8s` / `337ms/114.6s` | `REQ` 行不打印；upstream 行写两段 |
 
 源站只在 `upstream` 行的对端字段出现一次，`client` 行不再末尾括注——路径本身能看出是 pip 还是 apt，具体走了哪台上游看同一时刻的 `upstream` 行。
+
+### 级别颜色
+
+终端里 `WARN` 标黄、`ERROR` 标红，`INFO` / `DEBUG` 保持本色：
+
+- 只给级别标签上色，行内容（时间、消息、`k=v` 字段）全是纯文本，`grep` / `awk` 按列切不受影响。
+- 是否上色看 stdout 是不是字符设备：直连终端才开，重定向到文件、管道给 `tee` / `journald` 时自动关，日志文件里不会出现 ANSI 转义。
+
+### 长路径压缩
+
+上游把文件按哈希打散到深层目录（`packages/<2hex>/<2hex>/<64hex>/`），原样打印一行能到几百字节，把真正有用的包名挤到屏幕外。规则是：
+
+- 路径长度 ≤ `32 + 6 + len(最后一段)` 时原样打印，索引页、落地页、短文件路径都不受影响。
+- 超过时压成 `前 32 字节` + `......`（六个点）+ `最后一段`（文件名）；最后一段超过 32 字节时整行还会更长，仍按此规则不截断文件名。
+- 末尾是 `/` 的路径取上一段当最后一段（如 `/pip/pypi/charset-normalizer/`），不会出现省略号后面空着。
+- 压缩在请求进入时做一次，同一次请求的 `client` / `upstream` 各行用同一个压缩结果，仍可按路径配对。
+
+```shell
+# 原文 133 字节，压完 32 + 6 + 41 = 79 字节
+client 127.0.0.1 REQ typing_extensions@4.16.0 /pip/pytorch/packages/49/d3/b844......typing_extensions-4.16.0-py3-none-any.whl miss
+```
 
 ## 客户端 → 缓存
 
@@ -125,7 +147,8 @@ client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl mi
 
 | 文件 | 改动 |
 |---|---|
-| `internal/httpx/access.go` | 字段拼装、场景判定、`REQ`/`END` 事件、耗时两段 |
+| `internal/logging/logging.go` | 紧凑单行格式；终端下 WARN 黄 / ERROR 红（`isTerminal` 判定后自动关色）|
+| `internal/httpx/access.go` | 字段拼装、场景判定、`REQ`/`END` 事件、耗时两段、长路径压缩（`shortURI`） |
 | `internal/pip/handler.go` | 四个调用点：`serveIndex` / `serveFile` / `proxyHead` / `proxyHeadURL` |
 | `internal/pip/label.go` | 索引页产出补 `@*`（文件页已是 `name@version`） |
 | `internal/apt/handler.go` | 对齐同一套行格式 |
