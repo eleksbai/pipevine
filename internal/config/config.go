@@ -90,6 +90,10 @@ type Config struct {
 	// Bandwidth 是下行带宽估算（字节/秒），只用于访问日志的快慢判定，
 	// 来自环境变量 PIPEVINE_BANDWIDTH，默认 200KB/s。
 	Bandwidth int64 `yaml:"-"`
+	// UpstreamProxy 是回源使用的 HTTP 代理，来自环境变量 PIPEVINE_PROXY。
+	// nil 表示直连：不读 HTTP_PROXY / HTTPS_PROXY / NO_PROXY，
+	// 避免环境里遗留的代理设置让回源悄悄绕路。
+	UpstreamProxy *url.URL `yaml:"-"`
 	// Mounts 是挂载点清单，只来自 routes.json（yaml 不提供该段）。
 	Mounts []Mount `yaml:"-"`
 
@@ -180,7 +184,25 @@ func (c *Config) normalizeRuntime() error {
 	if bw > 0 {
 		c.Bandwidth = bw
 	}
+	proxy, err := parseProxy(os.Getenv("PIPEVINE_PROXY"))
+	if err != nil {
+		return err
+	}
+	c.UpstreamProxy = proxy
 	return nil
+}
+
+// ProxyDisplay 返回脱敏后的回源代理描述，供日志与 -dump 使用。
+// 代理 URL 里的密码以 ****** 代替，避免写进日志。
+func (c *Config) ProxyDisplay() string {
+	if c.UpstreamProxy == nil {
+		return "直连（不读 HTTP_PROXY / HTTPS_PROXY）"
+	}
+	u := c.UpstreamProxy
+	if u.User != nil {
+		return u.Scheme + "://" + u.User.Username() + ":******@" + u.Host
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // Quota 计算该挂载点的缓存配额：显式配置优先；全局上限为 0 表示不限制
@@ -202,6 +224,34 @@ func (c *Config) Quota(m *Mount) int64 {
 // SlowBytes 是访问日志的慢阈值：带宽 × 2s（默认 400KB）。
 // 命中对象超过它才多打一行 REQ，否则一行写完。
 func (c *Config) SlowBytes() int64 { return 2 * c.Bandwidth }
+
+// parseProxy 解析 PIPEVINE_PROXY，空值表示直连（返回 nil）。
+// 只接受 http / https：socks5 需要额外拨号器，未接入。
+func parseProxy(s string) (*url.URL, error) {
+	raw := strings.TrimSpace(s)
+	if raw == "" {
+		return nil, nil
+	}
+	if !strings.Contains(raw, "://") {
+		return nil, fmt.Errorf("PIPEVINE_PROXY %q 缺少 scheme（写 http://127.0.0.1:7897）", raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("PIPEVINE_PROXY %q 无法解析: %w", raw, err)
+	}
+	switch u.Scheme {
+	case "http", "https":
+	default:
+		return nil, fmt.Errorf("PIPEVINE_PROXY %q 只支持 http / https 代理（socks5 未接入）", raw)
+	}
+	if u.Host == "" {
+		return nil, fmt.Errorf("PIPEVINE_PROXY %q 缺少主机（写 http://127.0.0.1:7897）", raw)
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return nil, fmt.Errorf("PIPEVINE_PROXY %q 只能是 scheme://[user:pass@]host:port，不能带路径、查询串或片段", raw)
+	}
+	return u, nil
+}
 
 // parseBandwidth 解析 PIPEVINE_BANDWIDTH，接受 200KB / 512KB / 2MB，KB/MB 按 1024 进制。
 // 空值返回 0（表示不覆盖默认值）。

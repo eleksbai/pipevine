@@ -13,11 +13,11 @@
 
 | | `config.yaml`（保留） | `routes.json`（新增） |
 |---|---|---|
-| 内容 | 运行参数：`listen`、`cache_dir`、缓存上限、各类超时、日志带宽 | 只放 `mounts`：路径、协议、源站列表、索引页 TTL、配额覆盖、回源失败策略（`stale_on_error`） |
+| 内容 | 运行参数：`listen`、`cache_dir`、缓存上限、各类超时、日志带宽（回源代理另走环境变量 `PIPEVINE_PROXY`） | 只放 `mounts`：路径、协议、源站列表、索引页 TTL、配额覆盖、回源失败策略（`stale_on_error`） |
 | 谁改 | 运维改环境时 | WebUI / 管理员改业务映射 |
 | 写回 | 人写，程序只读 | 程序也要写，必须可整份重写 |
 
-YAML 不适合机器写回（注释、缩进、块标量会丢），所以把映射单独拆成 JSON；运行参数继续留在 YAML，WebUI 本期不提供这些入口。
+YAML 不适合机器写回（注释、缩进、块标量会丢），所以把映射单独拆成 JSON；运行参数继续留在 YAML，WebUI 本期不提供这些入口。回源代理是进程级网络参数，按 `PIPEVINE_BANDWIDTH` 的做法走环境变量 `PIPEVINE_PROXY`（`http://[user:pass@]host:port`，只接受 http / https；不设即直连，不读 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；写错直接启动失败）。
 
 ## 3. 文件位置
 
@@ -40,6 +40,7 @@ YAML 不适合机器写回（注释、缩进、块标量会丢），所以把映
       "protocol": "pip",
       "mount": "/pip/pypi/",
       "upstreams": [
+        { "name": "tuna", "url": "https://pypi.tuna.tsinghua.edu.cn/simple/" },
         { "name": "official", "url": "https://pypi.org/simple/" }
       ]
     },

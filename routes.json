@@ -4,6 +4,7 @@
       "protocol": "pip",
       "mount": "/pip/pypi/",
       "upstreams": [
+        { "name": "tuna", "url": "https://pypi.tuna.tsinghua.edu.cn/simple/" },
         { "name": "official", "url": "https://pypi.org/simple/" }
       ]
     },

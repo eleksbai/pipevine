@@ -17,6 +17,9 @@ CONFIG=./config.yaml
 LISTEN=:6181
 CACHE_DIR=./cache
 LOG_LEVEL=info
+# 回源代理（环境变量 PIPEVINE_PROXY）：只在进程环境里生效，不写进 config.yaml。
+# 写错 scheme 或端口会直接启动失败；想去掉代理就置 PROXY=""。
+PROXY=http://192.168.1.47:7897
 
 # 本机 Go 可能装在用户目录（未进系统 PATH）。
 export PATH="$HOME/.local/go/bin:/usr/local/go/bin:$PATH"
@@ -29,6 +32,13 @@ do_build() {
 
 do_run() {
 	[ -x "$BIN" ] || { echo "[pipevine] 找不到可执行文件 $BIN，先执行 ./run.sh build" >&2; exit 1; }
+	if [ -n "$PROXY" ]; then
+		export PIPEVINE_PROXY="$PROXY"
+		echo "[pipevine] 回源代理 $PIPEVINE_PROXY"
+	else
+		unset PIPEVINE_PROXY
+		echo "[pipevine] 回源直连（未设 PIPEVINE_PROXY）"
+	fi
 	# 实际启动命令（与下面 exec 完全一致）
 	echo "+ $BIN -config $CONFIG -listen $LISTEN -cache-dir $CACHE_DIR -log-level $LOG_LEVEL"
 	exec "$BIN" \

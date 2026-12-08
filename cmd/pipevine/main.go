@@ -70,6 +70,7 @@ func run() error {
 	}
 
 	log.Info(fmt.Sprintf("下行带宽 %dKB/s 慢阈值 %dKB", cfg.Bandwidth>>10, cfg.SlowBytes()>>10))
+	log.Info("上游代理 " + cfg.ProxyDisplay())
 
 	srv, err := server.New(cfg, log)
 	if err != nil {
@@ -207,6 +208,7 @@ func dumpConfig(cfg *config.Config) {
 	fmt.Printf("upstream_header_timeout: %s\n", cfg.UpstreamHeaderTimeout.Duration())
 	fmt.Printf("upstream_idle_timeout: %s\n", cfg.UpstreamIdleTimeout.Duration())
 	fmt.Printf("bandwidth: %dKB/s (slow threshold %dKB)\n", cfg.Bandwidth>>10, cfg.SlowBytes()>>10)
+	fmt.Printf("upstream_proxy: %s\n", cfg.ProxyDisplay())
 	fmt.Printf("mounts: %d\n", len(cfg.Mounts))
 	for i := range cfg.Mounts {
 		m := &cfg.Mounts[i]

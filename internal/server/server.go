@@ -130,6 +130,7 @@ func (s *Server) applyMounts(mounts []config.Mount) error {
 			HeaderTimeout:      s.cfg.UpstreamHeaderTimeout.Duration(),
 			Cooldown:           s.cfg.FallbackCooldown.Duration(),
 			FallbackOnNotFound: m.FallbackOnNotFound,
+			Proxy:              s.cfg.UpstreamProxy,
 			Logger:             s.log.With("mount", m.Path),
 		})
 

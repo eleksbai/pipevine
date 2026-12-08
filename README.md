@@ -29,9 +29,11 @@ go build -o pipevine ./cmd/pipevine
 
 命令行参数：`-config`（默认 `config.yaml`）、`-routes`（默认空，依次取 `PIPEVINE_ROUTES` 与 `./routes.json`）、`-listen`、`-cache-dir`、`-log-level`（debug/info/warn/error）、`-dump`。
 
+环境变量：`PIPEVINE_ROUTES`（路由文件）、`PIPEVINE_BANDWIDTH`（下行带宽，默认 `200KB`）、`PIPEVINE_PROXY`（回源代理，如 `http://127.0.0.1:7897`，支持 `http://user:pass@host:port`；只接受 http / https，写错启动失败）。**不设 `PIPEVINE_PROXY` 即直连，不读 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`**：回源是否走代理只由这一个变量决定，环境里裸着的代理设置不会让回源悄悄绕路。
+
 ## 启动脚本
 
-`./run.sh` 编译并前台启动，参数写死在脚本顶部：
+`./run.sh` 编译并前台启动，参数写死在脚本顶部（`LISTEN` / `CACHE_DIR` / `LOG_LEVEL` / 回源代理 `PROXY`）：
 
 ```bash
 ./run.sh        # 默认：先编译，再前台启动（最新代码）
@@ -39,9 +41,10 @@ go build -o pipevine ./cmd/pipevine
 ./run.sh run    # 只启动，不编译
 ```
 
-启动前会打印一行完整命令，照着这行就能手工复现：
+脚本会把顶部的 `PROXY`（当前 `http://192.168.1.47:7897`）导出成 `PIPEVINE_PROXY`；置成 `PROXY=""` 则直连。启动前会打印代理与一行完整命令，照着这行就能手工复现：
 
 ```text
+[pipevine] 回源代理 http://192.168.1.47:7897
 + ./pipevine -config ./config.yaml -listen :6181 -cache-dir ./cache -log-level info
 ```
 
@@ -77,7 +80,7 @@ docker build -t pipevine:latest .
 - 镜像里带一份 `config.yaml` 与 `routes.json` 作默认值，`-v` 挂载即覆盖（不挂载也能用镜像内那两份）。注意镜像内路由是构建时的快照：改上游要么重新编译（`docker build` 前后会换掉二进制层）再 build，要么用挂载的文件 —— 改完 `docker kill -s HUP pipevine`（或 `curl -X POST http://127.0.0.1:6181/admin/routes/reload`）热重载。
 - `cache_dir` 是相对路径（`./cache`），容器内即 `/app/cache`，正好对应缓存卷；若在挂载的配置里改成绝对路径，卷要改挂到那个路径。
 - 容器内以 root 运行，bind mount 宿主机目录不需要 chown。
-- 换配置文件：`docker run ... pipevine:latest -config /data/config.yaml` 覆盖 CMD；只换路由文件用 `-e PIPEVINE_ROUTES=/data/routes.json`。
+- 换配置文件：`docker run ... pipevine:latest -config /data/config.yaml` 覆盖 CMD；只换路由文件用 `-e PIPEVINE_ROUTES=/data/routes.json`；回源要走宿主机代理时用 `-e PIPEVINE_PROXY=http://host.docker.internal:7897`（Linux 下把 `host.docker.internal` 换成宿主机网桥地址，或加 `--network host`）。
 - 日志走 stdout（json-file 限 20MB × 3），`docker logs -f pipevine` 查看；管道/文件输出不带颜色，只有 `docker run -it` 直连终端时 WARN 黄 / ERROR 红。
 - 镜像内定义 HEALTHCHECK（wget 打 `127.0.0.1:6181/` 落地页，30s 一次），`docker ps` 能看到 healthy；改了 `listen` 端口要同步改它。
 - 镜像只装 `ca-certificates`，没有 tzdata：容器内日志时间戳是 UTC，要北京时间就自己加 `TZ` 并装 `tzdata`。
@@ -112,7 +115,7 @@ deb http://127.0.0.1:6181/apt/nvidia-cuda-2404/ /
 
 示例统一写 `127.0.0.1`（本机访问）；其它机器接入时换成本机在局域网里的地址，如 `192.168.1.10:6181`。`--index-url` 必须带端口，`--trusted-host` 只写主机名（`127.0.0.1`）：pip 对不带端口的条目匹配该主机的任意端口，改 `listen` 端口后客户端命令不用跟着改。
 
-挂载点与上游的对应关系全部写在仓库根的 [`routes.json`](routes.json)，代码不内置任何上游地址；`config.yaml` 只留运行参数，代码不读 yaml 里的 `mounts`（旧段直接删，见 AGENTS.md）。每个挂载点可配有序多上游（主 + 备），连接失败 / 超时 / 5xx / 429 自动切下一个并进入冷却窗口。字段契约见 [docs/routing.md](docs/routing.md)。
+挂载点与上游的对应关系全部写在仓库根的 [`routes.json`](routes.json)，代码不内置任何上游地址；`config.yaml` 只留运行参数，代码不读 yaml 里的 `mounts`（旧段直接删，见 AGENTS.md）。每个挂载点可配有序多上游（主 + 备），连接失败 / 超时 / 5xx / 429 自动切下一个并进入冷却窗口。字段契约见 [docs/routing.md](docs/routing.md)。回源要穿墙时设 `PIPEVINE_PROXY`，所有挂载点共用同一个代理，不设即直连。
 
 改完 `routes.json` 不必重启：`kill -HUP <pid>` 或 `curl -X POST http://127.0.0.1:6181/admin/routes/reload` 会重读并原子替换路由表；校验失败保留旧表并返回错误列表。
 

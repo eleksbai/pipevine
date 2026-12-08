@@ -25,6 +25,9 @@ type Options struct {
 	Cooldown      time.Duration
 	// FallbackOnNotFound 打开后 404/410 也尝试下一个上游（go 语义）。
 	FallbackOnNotFound bool
+	// Proxy 是回源代理（来自 PIPEVINE_PROXY）；nil 表示直连，
+	// 不读 HTTP_PROXY / HTTPS_PROXY / NO_PROXY。
+	Proxy *url.URL
 	// Logger 可选：记录上游失败与切换，便于定位弱网问题。
 	Logger *slog.Logger
 }
@@ -77,7 +80,6 @@ func New(bases []*url.URL, opts Options) *Pool {
 		opts.Cooldown = 30 * time.Second
 	}
 	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -91,6 +93,11 @@ func New(bases []*url.URL, opts Options) *Pool {
 		ForceAttemptHTTP2:     true,
 		// 缓存的是上游原始字节：禁止透明解压，Content-Length 才可信。
 		DisableCompression: true,
+	}
+	// 代理只认显式配置：Transport.Proxy 为 nil 即直连，不读环境变量里的
+	// HTTP_PROXY / HTTPS_PROXY / NO_PROXY。
+	if opts.Proxy != nil {
+		transport.Proxy = http.ProxyURL(opts.Proxy)
 	}
 	p := &Pool{opts: opts, client: &http.Client{Transport: transport}, log: opts.Logger}
 	for _, b := range bases {
