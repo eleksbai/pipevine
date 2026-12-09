@@ -6,7 +6,7 @@
 
 ## 状态
 
-已实现并端到端验证：**pip（M1）**、**apt（M4）**、**只读监控后台（M6 部分）**。npm / go / docker / 路由写操作未开始。设计文档见 [docs/design.md](docs/design.md)。
+已实现并端到端验证：**pip（M1）**、**apt（M4）**、**只读监控后台（M6 部分）**。npm / go / docker / 路由写操作未开始。架构原则（文件系统持久化、统计内存态、不设安全边界、不兼容旧版本）见 [docs/architecture.md](docs/architecture.md)，设计文档见 [docs/design.md](docs/design.md)。
 
 本文描述的是**当前代码**的行为。路由映射已拆到仓库根的 [`routes.json`](routes.json)（字段契约见 [docs/routing.md](docs/routing.md)）；pip 仍有一部分目标态未落地（四层缓存布局、索引页新鲜度跟随上游、`stale_on_error` 实际生效），见 [docs/index-url-simple.md](docs/index-url-simple.md)。
 
