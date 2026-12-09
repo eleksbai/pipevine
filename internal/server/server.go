@@ -131,7 +131,8 @@ func (s *Server) applyMounts(mounts []config.Mount) error {
 			Cooldown:           s.cfg.FallbackCooldown.Duration(),
 			FallbackOnNotFound: m.FallbackOnNotFound,
 			Proxy:              s.cfg.UpstreamProxy,
-			Logger:             s.log.With("mount", m.Path),
+			Mount:              m.Path,
+			Logger:             s.log,
 		})
 
 		var h http.Handler

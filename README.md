@@ -115,7 +115,7 @@ deb http://127.0.0.1:6181/apt/nvidia-cuda-2404/ /
 
 示例统一写 `127.0.0.1`（本机访问）；其它机器接入时换成本机在局域网里的地址，如 `192.168.1.10:6181`。`--index-url` 必须带端口，`--trusted-host` 只写主机名（`127.0.0.1`）：pip 对不带端口的条目匹配该主机的任意端口，改 `listen` 端口后客户端命令不用跟着改。
 
-挂载点与上游的对应关系全部写在仓库根的 [`routes.json`](routes.json)，代码不内置任何上游地址；`config.yaml` 只留运行参数，代码不读 yaml 里的 `mounts`（旧段直接删，见 AGENTS.md）。每个挂载点可配有序多上游（主 + 备），连接失败 / 超时 / 5xx / 429 自动切下一个并进入冷却窗口。字段契约见 [docs/routing.md](docs/routing.md)。回源要穿墙时设 `PIPEVINE_PROXY`，所有挂载点共用同一个代理，不设即直连。
+挂载点与上游的对应关系全部写在仓库根的 [`routes.json`](routes.json)，代码不内置任何上游地址；`config.yaml` 只留运行参数，代码不读 yaml 里的 `mounts`（旧段直接删，见 AGENTS.md）。每个挂载点可配有序多上游（主 + 备），连接失败 / 超时 / 5xx / 429 自动切下一个并进入冷却窗口；`/pip/pypi/` 额外开了 `fallback_on_not_found`：清华镜像还没同步到新包时回 404，服务端继续问官方源，不会当成「包不存在」，且 404 不冷却镜像站；所有上游都 404 才回 404。字段契约见 [docs/routing.md](docs/routing.md)。回源要穿墙时设 `PIPEVINE_PROXY`，所有挂载点共用同一个代理，不设即直连。
 
 改完 `routes.json` 不必重启：`kill -HUP <pid>` 或 `curl -X POST http://127.0.0.1:6181/admin/routes/reload` 会重读并原子替换路由表；校验失败保留旧表并返回错误列表。
 

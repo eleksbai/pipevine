@@ -115,7 +115,7 @@ func (h *Handler) revalidate(w http.ResponseWriter, r *http.Request, rel string,
 		URI:     a.RequestURI(),
 		Label:   rel,
 		Source: func(ctx context.Context) (*http.Response, string, error) {
-			res, ferr := h.pool.Do(ctx, http.MethodGet, hdr, func(base *url.URL) (string, error) {
+			res, ferr := h.pool.Do(ctx, http.MethodGet, hdr, rel, func(base *url.URL) (string, error) {
 				return upstream.Join(base, rel), nil
 			})
 			if ferr != nil {
@@ -191,7 +191,7 @@ func (h *Handler) miss(w http.ResponseWriter, r *http.Request, rel string, mutab
 		URI:     a.RequestURI(),
 		Label:   rel,
 		Source: func(ctx context.Context) (*http.Response, string, error) {
-			res, ferr := h.pool.Do(ctx, http.MethodGet, nil, func(base *url.URL) (string, error) {
+			res, ferr := h.pool.Do(ctx, http.MethodGet, nil, rel, func(base *url.URL) (string, error) {
 				return upstream.Join(base, rel), nil
 			})
 			if ferr != nil {
@@ -278,7 +278,7 @@ func (h *Handler) passthrough(w http.ResponseWriter, r *http.Request, rel string
 
 	a.Bypass()
 	a.Upstream(h.upstreamHint())
-	res, err := h.pool.Do(r.Context(), r.Method, hdr, func(base *url.URL) (string, error) {
+	res, err := h.pool.Do(r.Context(), r.Method, hdr, rel, func(base *url.URL) (string, error) {
 		return upstream.Join(base, rel), nil
 	})
 	if err != nil {

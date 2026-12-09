@@ -132,7 +132,7 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string,
 		URI:     a.RequestURI(),
 		Label:   Label(rel),
 		Source: func(ctx context.Context) (*http.Response, string, error) {
-			res, ferr := h.pool.Do(ctx, http.MethodGet, hdr, func(base *url.URL) (string, error) {
+			res, ferr := h.pool.Do(ctx, http.MethodGet, hdr, Label(rel), func(base *url.URL) (string, error) {
 				return upstream.Join(base, rel), nil
 			})
 			if ferr != nil {
@@ -229,7 +229,7 @@ func (h *Handler) upstreamHint() string {
 func (h *Handler) proxyHead(w http.ResponseWriter, r *http.Request, rel string, a *httpx.Access) {
 	a.Bypass()
 	a.Upstream(h.upstreamHint())
-	res, err := h.pool.Do(r.Context(), http.MethodHead, http.Header{"Accept": {"text/html"}}, func(base *url.URL) (string, error) {
+	res, err := h.pool.Do(r.Context(), http.MethodHead, http.Header{"Accept": {"text/html"}}, Label(rel), func(base *url.URL) (string, error) {
 		return upstream.Join(base, rel), nil
 	})
 	if err != nil {

@@ -88,6 +88,19 @@ upstream pypi.org END certifi@2024.8.30 /pip/pypi/certifi/certifi-2024.8.30-py3-
 - 两者差值就是正文传输本身的开销（上例 114.6s − 0.337s ≈ 114.3s 全花在搬 1.6MB 上）。
 - 回源失败写成 `failed <原因> <耗时>`，原因取 `dns` / `timeout` / `refused` / `reset` / `eof` / `canceled` / `error` 之一；状态码已知（如 5xx）时不写 `failed`，直接记状态码。
 
+### 选择阶段的 WARN（切上游）
+
+切上游是诊断日志，不走上面那套字段，顺序固定为「挂载点 包 当前上游 结论」，全英文，字段之间只用空格分开、不写 `mount=` / `pkg=` 这类前缀——这行是给人读的，不是给解析器读的：
+
+```shell
+WARN /pip/pypi/ knishio-kcore@* https://pypi.tuna.tsinghua.edu.cn/simple/ no data (404), trying next https://pypi.org/simple/
+WARN /pip/pypi/ not-a-real-pkg-zzz@* https://pypi.org/simple/ no data (404), no more upstream
+```
+
+- `no data (<code>)`：上游明确答复没有这个对象（404/410）；只有开了 `fallback_on_not_found` 的挂载点会因此切上游，未开启时直接回 404，不打这行。
+- `failed (<code>)`：5xx / 429；`failed (<err>)`：连不上、超时。两者都会进冷却窗口。
+- 最后一个上游写 `no more upstream`，不假装还有下一个。
+
 ## 分场景设计：客户端 → 缓存
 
 判定都在请求进入的那一刻完成：miss 看是否命中，hit 看已知 `Size`。没有"等一会儿再决定"的中间态，因此 `REQ` 的时间戳就是请求开始时刻。

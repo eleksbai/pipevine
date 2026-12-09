@@ -6,7 +6,8 @@
       "upstreams": [
         { "name": "tuna", "url": "https://pypi.tuna.tsinghua.edu.cn/simple/" },
         { "name": "official", "url": "https://pypi.org/simple/" }
-      ]
+      ],
+      "fallback_on_not_found": true
     },
     {
       "protocol": "pip",

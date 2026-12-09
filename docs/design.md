@@ -83,7 +83,7 @@
 
 - 每个挂载点配置一个**有序上游列表**（主 + 备），同一挂载点共用一个缓存库，存储按挂载点隔离
 - 只在选择阶段回退：连接失败、TLS 失败、超时、`5xx`、`429` 时切下一个上游；一旦开始向客户端写字节就不再切换
-- `404/410` 默认不切换（对象不存在，换上游只是多耗一次带宽）；go 挂载点例外，按 GOPROXY 的逗号语义继续尝试下一个上游
+- `404/410` 默认不切换（对象不存在，换上游只是多耗一次带宽）；go 挂载点按 GOPROXY 的逗号语义继续尝试下一个上游，pip 的镜像站挂载点同样打开（镜像站尚未同步到新包，见 `fallback_on_not_found`）
 - 失败上游进入冷却窗口（默认 30s），窗口内直接跳过，避免每个请求都吃一次超时——弱网下超时成本很高
 - 不做并发竞速（hedged request）：出口带宽稀缺，双倍回源不可接受
 - 一致性以先命中者为准：对象元数据记录实际来源上游，不跨上游比对版本；镜像滞后由索引页的新鲜度窗口兜底
@@ -104,7 +104,7 @@
 }
 ```
 
-`fallback_on_not_found` 只在 go 挂载点打开，其余协议默认 false；npm / go 尚未实现，`protocol` 的取值届时再扩展，完整字段见 [routing.md](routing.md) 第 4 节。
+`fallback_on_not_found` 默认 false，按挂载点打开：go（未实现）按逗号语义，pip 的 `/pip/pypi/` 因为主上游是镜像站也开着（镜像站回 404 不算源站故障，不冷却源站；所有上游都 404 才回 404，见 [routing.md](routing.md) 第 4.2 节）。
 
 ## 3. pip
 
@@ -256,7 +256,7 @@
 | npm 上游 | npmjs / npmmirror | registry.npmjs.org 主 / registry.npmmirror.com 备 |
 | go 上游 | proxy.golang.org / goproxy.cn | proxy.golang.org 主 / goproxy.cn 备 |
 | go 校验和 | sumdb 透传 / 客户端关闭校验 | 透传 |
-| 多上游回退 | 触发条件与冷却窗口 | 连接/超时/5xx/429 切换，go 额外 404/410；冷却 30s |
+| 多上游回退 | 触发条件与冷却窗口 | 连接/超时/5xx/429 切换；go 与 pip 镜像站挂载点额外对 404/410 继续尝试（404 不冷却）；冷却 30s |
 | docker 上游端口 | Hub / TCR 监听端口 | 8083 / 8084 |
 | docker 接入方式 | dockerd insecure mirror / containerd http host / 后续自签证书 | 本期 HTTP + insecure |
 | 缓存目录 | 低配设备上的数据盘摆放 | — |
@@ -320,7 +320,7 @@
 - pip：`pip download --no-cache-dir --index-url http://127.0.0.1:6181/pip/pypi/ six` 成功，文件 sha256 与索引页 `#sha256=` 一致；二次请求走本地；PyTorch `/pip/pytorch/cu130/torch/` 291 条链接全部改写且无残留绝对地址。
 - apt：`apt-get update`（noble main，4.1 MB）与 `apt-get download hello` 通过本服务完成；二次 update 全部命中。
 - 弱网：7.1 MB wheel 在 296 s 内边下边送达客户端且 sha256 一致，同时落盘；客户端 3 s 后中断的请求在后台继续下载（临时文件持续增长）。
-- 回退：把不可达上游放在首位时自动切到备用上游并打印 `upstream … failed, trying next`，冷却窗口内不再重试。
+- 回退：把不可达上游放在首位时自动切到备用上游并打印 `/pip/pypi/ <包@版本> <源站> failed (<原因>), trying next <下一个源站>`，冷却窗口内不再重试。
 
 ### 15.5 已知限制
 

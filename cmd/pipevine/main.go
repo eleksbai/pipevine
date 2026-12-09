@@ -212,8 +212,8 @@ func dumpConfig(cfg *config.Config) {
 	fmt.Printf("mounts: %d\n", len(cfg.Mounts))
 	for i := range cfg.Mounts {
 		m := &cfg.Mounts[i]
-		fmt.Printf("  - %s  %-4s  %-22s quota=%d MiB  ttl=%s  stale=%t\n",
-			m.Path, m.Protocol, m.ID, cfg.Quota(m)>>20, m.MetadataTTL.Duration(), m.StaleOnError)
+		fmt.Printf("  - %s  %-4s  %-22s quota=%d MiB  ttl=%s  stale=%t  fallback=%t\n",
+			m.Path, m.Protocol, m.ID, cfg.Quota(m)>>20, m.MetadataTTL.Duration(), m.StaleOnError, m.FallbackOnNotFound)
 		for _, u := range m.Bases {
 			fmt.Printf("      upstream: %s\n", u)
 		}
