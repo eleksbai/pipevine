@@ -21,12 +21,12 @@ import (
 //
 //	client 127.0.0.1 REQ six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl miss
 //	client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl miss 200 11.0KB 88ms
-//	browser 127.0.0.1 REQ - /
+//	browser 127.0.0.1 REQ - /pip/pypi
 //	upstream pypi.org REQ six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl
 //	upstream pypi.org END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl 200 11.0KB 21ms/24ms
 //
 // 来源按请求路径首段判定：pip、apt 等协议前缀记 client（包管理器），
-// 其余（落地页、补斜杠重定向、未知挂载点 404、管理接口）记 browser。
+// 其余（补斜杠重定向、未知挂载点 404）记 browser；监控页与管理接口不记日志。
 // browser 没有缓存判定与回源，进来打一行就够了，End 不再补 END。
 //
 // 行数由场景决定（见 logging.md）：miss / stale 一律两行（REQ 立即打），
@@ -59,6 +59,7 @@ type Access struct {
 	label string // 对象标识，如 six@1.16.0 / six@*
 	state string // hit / miss / stale / bypass
 	head  bool   // HEAD 无正文，命中一律不打 REQ
+	size  int64  // 对象字节数（命中取元数据，回源取实际下载量）
 
 	reqSent bool // 已打过 client REQ
 	upSent  bool // 已打过 upstream REQ
@@ -144,7 +145,13 @@ func (a *Access) RequestURI() string { return a.reqURI }
 
 // Total 记录对象总长度，供监控页计算剩余时间；n < 0 表示未知。
 func (a *Access) Total(n int64) {
-	if a.task != 0 && n >= 0 {
+	if n < 0 {
+		return
+	}
+	if a.size == 0 {
+		a.size = n
+	}
+	if a.task != 0 {
 		a.tracker.SetTotal(a.task, n)
 	}
 }
@@ -153,6 +160,9 @@ func (a *Access) Total(n int64) {
 func (a *Access) Hit(source string, size int64) {
 	a.SetSource(source)
 	a.state = "hit"
+	if size > 0 {
+		a.size = size
+	}
 	if a.task != 0 {
 		a.tracker.SetState(a.task, "hit")
 		a.tracker.Hit(a.mount)
@@ -215,6 +225,7 @@ func (a *Access) UpstreamResponse(code int) {
 func (a *Access) UpstreamBytes(n int64) {
 	if n > 0 {
 		a.upBytes = n
+		a.size = n
 		if a.task != 0 {
 			a.tracker.UpstreamBytes(a.mount, n)
 		}
@@ -264,7 +275,43 @@ func (a *Access) End() {
 		a.src, a.ip, a.labelOrDash(), a.uri, state,
 		a.rec.Status(), fmtSize(a.rec.Bytes()), fmtDur(now.Sub(a.start))))
 
+	a.recordAccess(now, state)
 	a.finishStats(state)
+}
+
+// recordAccess 把成功命中或回源的对象访问登记进进程内最近访问表。
+// 只记协议请求（mount 非空）、带缓存键、状态为 hit / miss / stale 且响应成功的请求；
+// HEAD / Range 透传（bypass）与上游 4xx/5xx 不视为缓存对象访问。
+func (a *Access) recordAccess(now time.Time, state string) {
+	if a.tracker == nil || a.mount == "" || a.key == "" {
+		return
+	}
+	switch state {
+	case "hit", "miss", "stale":
+	default:
+		return
+	}
+	if a.rec.Status() >= http.StatusBadRequest {
+		return
+	}
+	upstream := a.source
+	if upstream == "" {
+		upstream = a.hint
+	}
+	size := a.size
+	if size <= 0 {
+		size = a.rec.Bytes()
+	}
+	a.tracker.RecordAccess(stats.AccessRecord{
+		Time:     now,
+		Mount:    a.mount,
+		Key:      a.key,
+		Label:    a.label,
+		State:    state,
+		Client:   a.ip,
+		Upstream: upstream,
+		Size:     size,
+	})
 }
 
 // finishStats 把本次请求的最终状态写进进程内统计，并移除活跃任务。
@@ -370,7 +417,7 @@ const (
 )
 
 // shortURI 把超长路径压成「前 32 字节......文件名」。
-// 压完不比原文短就原样返回，短路径（含索引页、落地页）不受影响；
+// 压完不比原文短就原样返回，短路径（含索引页）不受影响；
 // 末尾是 / 时取上一段当文件名，保证省略号后面仍有可读的对象名。
 func shortURI(uri string) string {
 	p := strings.TrimSuffix(uri, "/")

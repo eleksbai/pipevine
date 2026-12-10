@@ -16,8 +16,10 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -178,26 +180,28 @@ func (a *Alias) Used() int64 {
 	return a.used
 }
 
-// DirUsage 扫描整个挂载点目录并返回占用字节数。
-// 口径类似 `du -sb`：统计目录内所有条目（含 _tmp、.pvmeta、目录本身）的表观大小，
-// 不做缓存，调用方需自行控制频率。
+// DirUsage 调用 du 统计整个挂载点目录的占用，返回字节数。
+// 刻意用系统的 du 而不是自己 walk：监控页要的口径与 `du -sk <dir>` 一致，
+// 包含缓存对象、.pvmeta、_maps、_tmp/ 与目录项。-k 在 GNU 与 BusyBox 上都可用，
+// 结果按 1024 字节换算成字节。调用方需自行控制频率。
 func (a *Alias) DirUsage() (int64, error) {
-	var total int64
-	err := filepath.WalkDir(a.dir, func(_ string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		info, ierr := d.Info()
-		if ierr != nil {
-			return ierr
-		}
-		total += info.Size()
-		return nil
-	})
+	out, err := exec.Command("du", "-sk", a.dir).Output()
 	if err != nil {
-		return 0, err
+		var ee *exec.ExitError
+		if errors.As(err, &ee) && len(ee.Stderr) > 0 {
+			return 0, fmt.Errorf("du %s: %w: %s", a.dir, err, strings.TrimSpace(string(ee.Stderr)))
+		}
+		return 0, fmt.Errorf("du %s: %w", a.dir, err)
 	}
-	return total, nil
+	fields := strings.Fields(string(out))
+	if len(fields) == 0 {
+		return 0, fmt.Errorf("du %s: no output", a.dir)
+	}
+	kb, err := strconv.ParseInt(fields[0], 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("du %s: parse %q: %w", a.dir, fields[0], err)
+	}
+	return kb * 1024, nil
 }
 
 // Quota 返回该别名的配额。

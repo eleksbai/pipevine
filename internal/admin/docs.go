@@ -35,6 +35,7 @@ func (h *Handler) serveLlms(w http.ResponseWriter, r *http.Request) {
 	var b strings.Builder
 	b.WriteString("# Pipevine\n\n")
 	b.WriteString("> 内网 pip / apt 包缓存代理：首次请求回源并落盘，后续命中本地。单二进制、单进程、只读数据面。\n\n")
+	b.WriteString("仓库：https://github.com/eleksbai/pipevine\n\n")
 
 	b.WriteString("## 当前实例\n\n")
 	fmt.Fprintf(&b, "- 地址：%s\n", base)
@@ -83,19 +84,21 @@ func (h *Handler) serveLlms(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("- pip 文件 URL 必须由上游索引页登记；客户端直接拼接未登记的文件路径会得到 404，不会回源。\n")
 	b.WriteString("- 可变对象（pip 索引页、apt Release/Packages）按该挂载点的 `index_ttl` 复验；不可变对象（wheel、.deb）长期缓存。\n")
 	b.WriteString("- 配额 0 表示不限制；非 0 时超限按最近访问时间（近似 LRU）淘汰，淘汰单位是缓存对象。\n")
-	b.WriteString("- 监控页的 `used_bytes` 按目录扫描（类似 `du -sb`，10 秒缓存），包含 `.pvmeta`、`_maps`、`_tmp/` 与目录项；配额淘汰仍使用缓存区的增量账，两者口径不同。\n")
+	b.WriteString("- 监控页的 `used_bytes` 由 `du -sk <挂载点目录>` 统计（10 秒缓存），按 1024 字节换算；包含缓存对象、`.pvmeta`、`_maps`、`_tmp/` 与目录项，是磁盘块占用而非表观大小；配额淘汰仍使用缓存区的增量账，两者口径不同。\n")
 	b.WriteString("- 同一对象的并发请求单飞合并：一条上游下载同时喂给多个客户端，客户端中途断开后后台仍会下完并入缓存。\n\n")
 
 	b.WriteString("## 只读监控接口\n\n")
 	b.WriteString("| 接口 | 说明 |\n|---|---|\n")
-	b.WriteString("| `GET /admin/` | HTML 监控页，每 2 秒轮询概览、每 15 秒刷新缓存清单，并显示最近完成 20 条 |\n")
+	b.WriteString("| `GET /`（同 `/admin/`） | HTML 监控页：最近任务、挂载点与包列表；任务每 1 秒轮询，包列表每 15 秒刷新 |\n")
 	b.WriteString("| `GET /admin/api/overview` | 实时任务、挂载点用量与本次运行计数（JSON） |\n")
+	b.WriteString("| `GET /admin/api/access?limit=<n>&mount=<挂载点>` | 最近访问；进程内保留最近 1000 条，默认 100，最大 1000（JSON） |\n")
 	b.WriteString("| `GET /admin/api/catalog?mount=<挂载点>` | 指定挂载点的缓存对象清单（JSON）；不写 mount 返回全部 |\n")
 	b.WriteString("| `GET /llms.txt` | 本文 |\n")
 	b.WriteString("| `GET /capabilities.txt` | 机器可读能力清单 |\n")
 	b.WriteString("| `POST /admin/routes/reload` | 重新读取 routes.json；校验失败保留旧表并返回 400。唯一的写接口 |\n\n")
 
 	b.WriteString("### overview JSON 字段\n\n")
+	b.WriteString("- `disk`：缓存目录所在文件系统的 `path`、`total_bytes`、`free_bytes`（非特权可用空间）、`used_percent`（保留一位小数）、`warning`（`used_percent > 90` 且 `free_bytes < 10 GiB`）。\n")
 	b.WriteString("- `mounts[]`：`path`、`protocol`、`dir`、`used_bytes`、`quota_bytes`、`upstreams[]`、`metadata_ttl`、`stale_on_error`、`objects`（-1 表示尚未扫描）、`hits` / `misses`（本次运行）、`bytes_served` / `upstream_bytes`（本次运行）、`client_tasks` / `download_tasks`、`client_rate` / `download_rate`（字节/秒）。\n")
 	b.WriteString("- `clients[]`：正在进行的客户端请求；`client` 是客户端 IP，`label` 是包名@版本（pip）或仓库内路径（apt），`uri` 是请求路径，`bytes` / `total` / `rate` / `eta_seconds` 是传输进度。\n")
 	b.WriteString("- `downloads[]`：正在进行的上游下载；按缓存键单飞，多个客户端共享一条时只出现一条；`upstream` 是实际回源地址。\n")
@@ -106,7 +109,12 @@ func (h *Handler) serveLlms(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("- `packages[]`：按包聚合的 `name`、`versions`（真实版本数，不含索引页的 `*`）、`objects`（对象数）、`size`、`hits`（该包所有对象命中数之和）、`last_access`。\n")
 	b.WriteString("- `objects[]`：`key`（缓存键）、`label`（包@版本或路径）、`package`、`version`、`kind`（`index` / `file` / `metadata` / `package` / `internal`）、`size`、`hits`、`last_access`、`upstream`、`mutable`、`fetched_at`。\n")
 	b.WriteString("- `hits` 来自对象的 `.pvmeta`：进程内累加后每 10 秒写入，最多延迟约 10 秒；对象被淘汰时计数一起删除。\n")
-	b.WriteString("- 清单扫描结果缓存 15 秒；`objects` 在概览页可能显示上一次扫描的数量。\n\n")
+	b.WriteString("- 清单扫描结果缓存 15 秒；`mounts[].objects` 由 catalog 扫描填充，未扫描时为 -1。\n\n")
+
+	b.WriteString("### access JSON 字段\n\n")
+	b.WriteString("- `items[]`：按时间倒序的最近访问；`time`、`mount`、`protocol`、`package`、`version`、`label`、`kind`、`key`、`size`、`state`（`hit` / `miss` / `stale`）、`client`、`upstream`。\n")
+	b.WriteString("- `total` 是匹配当前 `mount` 的全部条数（最多 1000）；`limit` 是本次请求的上限，默认 100，超过 1000 按 1000 处理。\n")
+	b.WriteString("- 数据只在进程内，重启清空；没有历史存储。\n\n")
 
 	b.WriteString("## 给 AI 的使用规则\n\n")
 	b.WriteString("1. 读包：按上表配置 pip / apt 客户端，不要绕过索引页直接构造文件 URL。\n")
@@ -152,6 +160,7 @@ func (h *Handler) serveCapabilities(w http.ResponseWriter, r *http.Request) {
 
 	var b strings.Builder
 	b.WriteString("service=pipevine\n")
+	b.WriteString("repository=https://github.com/eleksbai/pipevine\n")
 	b.WriteString("api_version=1\n")
 	b.WriteString("description=内网 pip/apt 包缓存代理；首次回源并落盘，后续命中本地\n")
 	fmt.Fprintf(&b, "listen=%s\n", info.Listen)
@@ -171,6 +180,7 @@ func (h *Handler) serveCapabilities(w http.ResponseWriter, r *http.Request) {
 	}
 	b.WriteString("endpoint=GET /admin/ content_type=text/html auth=none read_only=true\n")
 	b.WriteString("endpoint=GET /admin/api/overview content_type=application/json auth=none read_only=true\n")
+	b.WriteString("endpoint=GET /admin/api/access content_type=application/json auth=none read_only=true params=mount,limit\n")
 	b.WriteString("endpoint=GET /admin/api/catalog content_type=application/json auth=none read_only=true params=mount\n")
 	b.WriteString("endpoint=GET /llms.txt content_type=text/plain auth=none read_only=true\n")
 	b.WriteString("endpoint=GET /capabilities.txt content_type=text/plain auth=none read_only=true\n")
@@ -181,14 +191,17 @@ func (h *Handler) serveCapabilities(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("pip_file_policy=index_registered_only\n")
 	b.WriteString("concurrency=single_flight_per_cache_key\n")
 	b.WriteString("cache_eviction=disabled_when_quota_bytes_is_0\n")
-	b.WriteString("used_bytes_scope=directory_scan_all_entries_apparent_size\n")
+	b.WriteString("used_bytes_scope=du_sk_allocated_size\n")
 	b.WriteString("usage_scan_cache=10s\n")
+	b.WriteString("recent_access_retention=1000_in_memory\n")
+	b.WriteString("recent_access_default_limit=100\n")
 	b.WriteString("metrics=hits,misses,bytes_served,upstream_bytes,rate,eta_seconds,elapsed_seconds\n")
 	b.WriteString("task_timestamps=started_at,finished_at\n")
 	b.WriteString("finished_retention=20_in_memory\n")
 	b.WriteString("metrics_persistence=hits_in_pvmeta_flush_10s\n")
 	b.WriteString("catalog_scan_cache=15s\n")
 	b.WriteString("rate_semantics=poll_interval_delta\n")
+	b.WriteString("page_poll=1s\n")
 	b.WriteString("auth=none\n")
 	b.WriteString("scope=intranet_only\n")
 

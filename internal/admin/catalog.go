@@ -94,63 +94,66 @@ func describe(m Mount, o cache.Object) CatalogObject {
 		}
 	}
 	v.MetaError = o.MetaErr
-
-	switch m.Protocol {
-	case config.ProtocolPip:
-		describePip(o.Key, &v)
-	case config.ProtocolApt:
-		describeApt(o.Key, &v)
-	default:
-		v.Kind = "file"
-		v.Label = o.Key
-	}
-
-	if pkg, ver, ok := strings.Cut(v.Label, "@"); ok {
-		v.Package, v.Version = pkg, ver
-	} else if m.Protocol == config.ProtocolApt {
-		if name, ver := debName(o.Key); name != "" {
-			v.Package, v.Version = name, ver
-		}
-	}
+	v.Kind, v.Label, v.Package, v.Version = describeKey(m.Protocol, o.Key)
 	return v
 }
 
-func describePip(key string, v *CatalogObject) {
+// describeKey 把缓存键按协议翻译为类型、展示标签、包名与版本。
+// 缓存清单与「最近访问」共用同一套口径。
+func describeKey(protocol, key string) (kind, label, pkg, ver string) {
+	switch protocol {
+	case config.ProtocolPip:
+		kind, label = describePipKey(key)
+	case config.ProtocolApt:
+		kind, label = describeAptKey(key)
+	default:
+		kind, label = "file", key
+	}
+	if p, v, ok := strings.Cut(label, "@"); ok {
+		pkg, ver = p, v
+	} else if protocol == config.ProtocolApt {
+		if name, version := debName(key); name != "" {
+			pkg, ver = name, version
+		}
+	}
+	return
+}
+
+func describePipKey(key string) (kind, label string) {
 	switch {
 	case strings.HasPrefix(key, "_index/"):
-		v.Kind = "index"
 		rel := strings.TrimPrefix(key, "_index/")
 		rel = strings.TrimSuffix(rel, "index.html")
-		v.Label = pip.Label(rel)
-		if v.Label == "" {
-			v.Label = "_root@*"
+		label = pip.Label(rel)
+		if label == "" {
+			label = "_root@*"
 		}
+		return "index", label
 	case strings.HasPrefix(key, "_maps/"):
 		// pip 的「文件名 → 上游 URL」登记表，属于内部元数据，不是可下载对象。
-		v.Kind = "internal"
-		v.Label = key
+		return "internal", key
 	default:
-		v.Kind = "file"
-		v.Label = pip.Label(key)
-		if v.Label == "" {
-			v.Label = path.Base(key)
+		label = pip.Label(key)
+		if label == "" {
+			label = path.Base(key)
 		}
+		return "file", label
 	}
 }
 
-func describeApt(key string, v *CatalogObject) {
+func describeAptKey(key string) (kind, label string) {
 	base := path.Base(key)
 	switch {
 	case base == "InRelease", base == "Release",
 		strings.HasPrefix(base, "Packages"), strings.HasPrefix(base, "Sources"),
 		strings.HasSuffix(base, ".gpg"), strings.HasSuffix(base, ".asc"):
-		v.Kind = "metadata"
+		kind = "metadata"
 	case strings.HasSuffix(base, ".deb"), strings.HasSuffix(base, ".udeb"):
-		v.Kind = "package"
+		kind = "package"
 	default:
-		v.Kind = "file"
+		kind = "file"
 	}
-	v.Label = key
+	return kind, key
 }
 
 // debName 从 Debian 包文件名取 <包名>_<版本>_<架构>.deb。

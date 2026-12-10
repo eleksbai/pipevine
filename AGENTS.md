@@ -18,6 +18,18 @@ go test -race ./internal/fetch ./internal/upstream                  # 动了这�
 - 用例失败即中止提交，由用户判断如何处理，不自行改用例。
 - 改配置字段或行为时同步更新 `docs/routing.md` 与 `README.md`，不留「文档说 A、代码做 B」。
 
+### 验证
+
+验证一律用自己的实例，**端口固定 `:46181`**，缓存目录固定 `./tmp/cache-46181`：
+
+```bash
+./pipevine -config ./config.yaml -listen :46181 -cache-dir ./tmp/cache-46181 -log-level info
+```
+
+- `:6181` 是**别人正在跑的实例**：不重启、不 kill、不往它上面发任何请求。
+- 验监控页必须先 `go build`，再从 `:46181` 取页面（`curl http://127.0.0.1:46181/`）；不要直接拿磁盘上的 `internal/admin/page.html` 测——那是 `//go:embed` 的源文件，与二进制里那份可能不是同一版。
+- 需要特定形状的数据（进行中任务、够撑出滚动条的已完成列表、混 hit/miss/failed）时，用假 `/admin/api/overview` 喂页面，但页面的 HTML 仍从 `:46181` 取，保证测的是二进制里内嵌的那一份。
+
 ## 行为
 
 以下情况必须英文，其余不限：
@@ -73,7 +85,7 @@ go test -race ./internal/fetch ./internal/upstream                  # 动了这�
 | 改什么 | 去哪 |
 |---|---|
 | 配置字段与校验 | `internal/config` |
-| 路由匹配、落地页、热重载 | `internal/server` |
+| 路由匹配、监控页分发、热重载 | `internal/server` |
 | 缓存落盘、元数据、配额淘汰 | `internal/cache` |
 | 主备选择、冷却窗口、单飞下载 | `internal/upstream`、`internal/fetch` |
 | pip / apt 协议语义 | `internal/pip`、`internal/apt` |

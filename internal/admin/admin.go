@@ -9,11 +9,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/eleksbai/pipevine/internal/cache"
@@ -66,7 +68,7 @@ func New(src Source) *Handler {
 }
 
 // usageTTL 是目录占用扫描结果的缓存时间。
-// 页面每 2 秒轮询，但不能每 2 秒 walk 一遍整个缓存盘。
+// 页面每 1 秒轮询，但不能每 1 秒 walk 一遍整个缓存盘。
 const usageTTL = 10 * time.Second
 
 type usageEntry struct {
@@ -136,10 +138,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		http.Redirect(w, r, "/admin/", http.StatusMovedPermanently)
-	case p == "/admin/":
+	case p == "/" || p == "/admin/":
 		h.servePage(w, r)
 	case p == "/admin/api/overview":
 		h.serveOverview(w, r)
+	case p == "/admin/api/access":
+		h.serveAccess(w, r)
 	case p == "/admin/api/catalog":
 		h.serveCatalog(w, r)
 	case p == "/admin/routes/reload":
@@ -176,11 +180,48 @@ type Overview struct {
 	CacheDir        string           `json:"cache_dir"`
 	CacheTotalBytes int64            `json:"cache_total_bytes"`
 	Bandwidth       int64            `json:"bandwidth"`
+	Disk            DiskView         `json:"disk"`
 	Totals          Totals           `json:"totals"`
 	Mounts          []MountView      `json:"mounts"`
 	Clients         []stats.TaskView `json:"clients"`
 	Downloads       []stats.TaskView `json:"downloads"`
 	Finished        []stats.TaskView `json:"finished"`
+}
+
+// DiskView 是缓存目录所在文件系统的容量。
+type DiskView struct {
+	Path        string  `json:"path"`
+	TotalBytes  int64   `json:"total_bytes"`
+	FreeBytes   int64   `json:"free_bytes"`
+	UsedPercent float64 `json:"used_percent"`
+	Warning     bool    `json:"warning"`
+}
+
+// 磁盘告警阈值：使用率超过 90% 且可用空间不足 10 GiB。
+const (
+	diskWarnPercent = 90
+	diskWarnFree    = 10 << 30
+)
+
+func diskUsage(path string) (DiskView, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return DiskView{}, fmt.Errorf("statfs %s: %w", path, err)
+	}
+	total := int64(st.Blocks) * int64(st.Bsize)
+	free := int64(st.Bavail) * int64(st.Bsize)
+	used := int64(st.Blocks-st.Bfree) * int64(st.Bsize)
+	pct := 0.0
+	if used+free > 0 {
+		pct = math.Round(float64(used)/float64(used+free)*1000) / 10
+	}
+	return DiskView{
+		Path:        path,
+		TotalBytes:  total,
+		FreeBytes:   free,
+		UsedPercent: pct,
+		Warning:     pct > diskWarnPercent && free < diskWarnFree,
+	}, nil
 }
 
 // Totals 是所有挂载点的汇总。
@@ -221,6 +262,12 @@ func (h *Handler) serveOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	info := h.src.Info()
+	disk, err := diskUsage(info.CacheDir)
+	if err != nil {
+		h.src.Log().Warn("read filesystem usage failed", "err", err)
+		httpx.Error(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
 	snap := stats.Snapshot{Now: time.Now(), Mounts: map[string]stats.MountView{}}
 	if tr := h.src.Tracker(); tr != nil {
 		snap = tr.Snapshot()
@@ -234,6 +281,7 @@ func (h *Handler) serveOverview(w http.ResponseWriter, r *http.Request) {
 		CacheDir:        info.CacheDir,
 		CacheTotalBytes: info.CacheTotalBytes,
 		Bandwidth:       info.Bandwidth,
+		Disk:            disk,
 		Clients:         snap.Clients,
 		Downloads:       snap.Downloads,
 		Finished:        snap.Finished,
@@ -297,6 +345,105 @@ func (h *Handler) serveOverview(w http.ResponseWriter, r *http.Request) {
 	ov.Totals.DownloadTasks = len(ov.Downloads)
 
 	writeJSON(w, r, ov)
+}
+
+// RecentAccess 是「最近访问」里的一条记录。
+type RecentAccess struct {
+	Time     time.Time `json:"time"`
+	Mount    string    `json:"mount"`
+	Protocol string    `json:"protocol"`
+	Package  string    `json:"package"`
+	Version  string    `json:"version"`
+	Label    string    `json:"label"`
+	Kind     string    `json:"kind"`
+	Key      string    `json:"key"`
+	Size     int64     `json:"size"`
+	State    string    `json:"state"`
+	Client   string    `json:"client"`
+	Upstream string    `json:"upstream,omitempty"`
+}
+
+// RecentResponse 是 /admin/api/access 的响应。
+type RecentResponse struct {
+	GeneratedAt time.Time      `json:"generated_at"`
+	Total       int            `json:"total"`
+	Limit       int            `json:"limit"`
+	Items       []RecentAccess `json:"items"`
+}
+
+const (
+	defaultAccessLimit = 100
+	maxAccessLimit     = 1000
+)
+
+// serveAccess 返回进程启动后最近的对象访问，按时间倒序。
+// 内存缓冲最多 1000 条；limit 默认 100，超过 1000 按 1000 处理。
+func (h *Handler) serveAccess(w http.ResponseWriter, r *http.Request) {
+	if !allowGet(w, r) {
+		return
+	}
+
+	limit := defaultAccessLimit
+	if raw := strings.TrimSpace(r.URL.Query().Get("limit")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n <= 0 {
+			httpx.Error(w, http.StatusBadRequest, "invalid limit: %q", raw)
+			return
+		}
+		if n > maxAccessLimit {
+			n = maxAccessLimit
+		}
+		limit = n
+	}
+
+	mounts := h.src.Mounts()
+	protocols := make(map[string]string, len(mounts))
+	for _, m := range mounts {
+		protocols[m.Path] = m.Protocol
+	}
+	want := strings.TrimSpace(r.URL.Query().Get("mount"))
+	if want != "" {
+		if _, ok := protocols[want]; !ok {
+			httpx.Error(w, http.StatusBadRequest, "unknown mount: %s", want)
+			return
+		}
+	}
+
+	var recent []stats.AccessRecord
+	if tr := h.src.Tracker(); tr != nil {
+		recent = tr.RecentAccess()
+	}
+
+	resp := RecentResponse{
+		GeneratedAt: time.Now(),
+		Limit:       limit,
+		Items:       make([]RecentAccess, 0, limit),
+	}
+	for _, rec := range recent {
+		if want != "" && rec.Mount != want {
+			continue
+		}
+		resp.Total++
+		if len(resp.Items) >= limit {
+			continue
+		}
+		kind, label, pkg, ver := describeKey(protocols[rec.Mount], rec.Key)
+		resp.Items = append(resp.Items, RecentAccess{
+			Time:     rec.Time,
+			Mount:    rec.Mount,
+			Protocol: protocols[rec.Mount],
+			Package:  pkg,
+			Version:  ver,
+			Label:    label,
+			Kind:     kind,
+			Key:      rec.Key,
+			Size:     rec.Size,
+			State:    rec.State,
+			Client:   rec.Client,
+			Upstream: rec.Upstream,
+		})
+	}
+	writeJSON(w, r, resp)
 }
 
 // CatalogObject 是缓存里的一个对象。

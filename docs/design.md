@@ -34,7 +34,7 @@
 | pip / npm / go / apt | `:6181` | `/pip/*`、`/npm/*`、`/go/*`、`/apt/*` | pypi / pytorch / npmjs / goproxy / apt 源 |
 | docker Hub | `:8083` | `/v2/*`（根挂载） | `registry-1.docker.io` |
 | docker TCR | `:8084` | `/v2/*`（根挂载） | TCR registry |
-| 监控后台 | `:6181` | `/admin/` | 进程内任务表 + 缓存目录扫描 |
+| 监控后台 | `:6181` | `/`、`/admin/` | 进程内任务表 + 最近访问缓冲 + `du` 用量 |
 
 - Go 单进程、静态编译、单容器镜像
 - 数据面两类监听：
@@ -204,11 +204,12 @@
 
 ## 9. 监控后台（只读，同端口）
 
-- 与缓存服务同一个 Go 二进制、同一个监听端口，挂在 `/admin/` 下；不新增管理端口，Docker 不需要额外端口映射
-- 只读：按挂载点分组的缓存对象清单、对象命中次数、容量占用与配额、正在进行的客户端请求与上游下载、速率与预计剩余时间，以及最近完成 20 条任务（含开始/完成时间）
-- 数据来源：进程内任务表（`internal/stats`）+ 缓存目录扫描（`internal/cache` 的 `Objects()` 与 `DirUsage()`）+ 对象的 `.pvmeta`；清单与占用扫描分别缓存 15 / 10 秒，命中计数每 10 秒合并落盘
+- 与缓存服务同一个 Go 二进制、同一个监听端口，根路径 `/` 与 `/admin/` 是同一个监控页；不新增管理端口，Docker 不需要额外端口映射
+- 只读：概览与挂载点用量、按渠道筛选的最近访问、缓存对象清单、对象命中次数、正在进行的客户端请求与上游下载、速率与预计剩余时间，以及最近完成 20 条任务（含开始/完成时间）
+- 数据来源：进程内任务表与最近访问环形缓冲（`internal/stats`）+ 缓存目录扫描（`internal/cache` 的 `Objects()`）+ `du -sk` 用量（`DirUsage()`）+ 对象的 `.pvmeta`；清单与占用扫描分别缓存 15 / 10 秒，命中计数每 10 秒合并落盘
+- 页面默认展示最近 100 条访问，可加载到 1000 条；概览与最近访问每 1 秒轮询
 - `/llms.txt` 与 `/capabilities.txt` 由当前 `routes.json` 与运行参数动态生成，供 AI 理解如何接入与读取监控数据
-- 无鉴权，只允许内网访问；后台请求不写访问日志，避免 2 秒一次轮询淹没包流量日志
+- 无鉴权，只允许内网访问；后台请求不写访问日志，避免 1 秒一次轮询淹没包流量日志
 - 不做：独立端口/进程、历史曲线、告警、缓存清理、路由写操作（`routes.json` 的 PUT / validate 仍是设计）
 - 契约、JSON 字段与指标口径见 [monitoring.md](monitoring.md)
 
@@ -225,7 +226,7 @@
 
 ## 11. 部署形态
 
-- 单容器，暴露 6181（pip / npm / go / apt，监控后台也在 `/admin/`）+ docker 上游端口（8083、8084…，随配置增长，容器侧需同步暴露）
+- 单容器，暴露 6181（pip / npm / go / apt，监控后台也在 `/` 与 `/admin/`）+ docker 上游端口（8083、8084…，随配置增长，容器侧需同步暴露）
 - 数据卷：缓存目录；缓存目录内部按挂载点分目录（`pip/pypi/`、`apt/ubuntu/`），可整盘挂载也可按挂载点分别挂载
 - 无特权要求（docker 以客户端 mirror 或显式 registry 地址接入，不做 NAT 拦截）
 
@@ -243,7 +244,7 @@
 - M3 go 通路：GOPROXY 透传（含 sumdb）
 - M4 apt（完成）
 - M5 docker：Hub mirror 端口 + 非 Hub registry 端口（见 7）
-- M6 只读监控后台与统计（部分完成：同端口 `/admin/`、overview / catalog、llms.txt / capabilities.txt；历史曲线、鉴权、写操作未开始）
+- M6 只读监控后台与统计（部分完成：同端口 `/`、`/admin/`、overview / access / catalog、llms.txt / capabilities.txt；历史曲线、鉴权、写操作未开始）
 
 每个阶段先跑通端到端，再补边界。
 
@@ -260,7 +261,7 @@
 | docker 上游端口 | Hub / TCR 监听端口 | 8083 / 8084 |
 | docker 接入方式 | dockerd insecure mirror / containerd http host / 后续自签证书 | 本期 HTTP + insecure |
 | 缓存目录 | 低配设备上的数据盘摆放 | — |
-| 管理端口号 | 与数据面同端口 `/admin/` | 已定：不新增端口 |
+| 管理端口号 | 与数据面同端口 `/`、`/admin/` | 已定：不新增端口 |
 | 统计持久化 | 命中数落 `.pvmeta`；实时任务不持久化 | 已定 |
 | 名称注册检查 | GitHub org / npm / PyPI | — |
 
@@ -281,7 +282,7 @@
 | `internal/apt` | 仓库文件缓存、可变/不可变判定、条件请求与 Range |
 | `internal/httpx` | 错误响应、流式 Flush、响应统计与访问日志 |
 | `internal/logging` | 紧凑单行日志格式（`时间 级别 消息`，字段按需追加） |
-| `internal/server` | 挂载路由（长前缀优先）、落地页、本地响应日志 |
+| `internal/server` | 挂载路由（长前缀优先）、监控页分发、本地响应日志 |
 
 ### 15.2 实现期补充的决策
 
@@ -306,7 +307,7 @@
 - 客户端到本项目：`client <ip> [包名@版本] <uri> <cache> <状态码> <大小> took <耗时> (<源站>)`
   - 命中缓存：一行，例 `client 127.0.0.1 six /pip/pypi/six/ hit 200 15.0KB took 0ms (pypi.org)`
   - 需要回源：先记一行 `client 127.0.0.1 six@1.5.0 /pip/pypi/…/six-1.5.0-py2.py3-none-any.whl fetching upstream`，响应发完再记最终行（`cache` 为 `miss` / `stale` / `bypass`）
-  - 本地响应（落地页、重定向、4xx）：一行，无 `cache` / `源站` 字段
+  - 本地响应（补斜杠重定向、4xx）：一行，无 `cache` / `源站` 字段
 - 本项目到源站：以 `upstream` 开头，成对出现
   - `upstream pypi.org /pip/pypi/six/ request`
   - `upstream pypi.org /pip/pypi/six/ 200 took 636ms`（拿不到响应时记 `failed took …`）

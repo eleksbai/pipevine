@@ -61,6 +61,22 @@ type Snapshot struct {
 	Mounts    map[string]MountView `json:"mounts"`
 }
 
+// AccessRecord 是一次缓存对象访问（命中或回源），由 httpx.Access 在请求结束时登记。
+// 它是监控首页「最近访问」的唯一数据来源：只在进程内保留，重启清空。
+type AccessRecord struct {
+	Time     time.Time `json:"time"`
+	Mount    string    `json:"mount"`
+	Key      string    `json:"key"`
+	Label    string    `json:"label"`
+	State    string    `json:"state"`
+	Client   string    `json:"client"`
+	Upstream string    `json:"upstream"`
+	Size     int64     `json:"size"`
+}
+
+// maxAccessRecords 是最近访问的环形缓冲上限。
+const maxAccessRecords = 1000
+
 type task struct {
 	id       int64
 	kind     string
@@ -98,6 +114,11 @@ type Tracker struct {
 	mounts    map[string]*mountCounters
 	// finished 保留最近完成的任务（最多 maxFinished 条），按完成时间倒序。
 	finished []TaskView
+
+	// access 是最近访问的环形缓冲：写满后从最旧的位置覆盖。
+	accessMu   sync.Mutex
+	access     []AccessRecord
+	accessNext int
 }
 
 // maxFinished 是监控页保留的已完成任务数量。
@@ -312,6 +333,50 @@ func (t *Tracker) findLocked(id int64) *task {
 		return tk
 	}
 	return t.downloads[id]
+}
+
+// RecordAccess 登记一次缓存对象访问；key 为空（非协议请求）时忽略。
+func (t *Tracker) RecordAccess(rec AccessRecord) {
+	if t == nil || rec.Key == "" {
+		return
+	}
+	if rec.Time.IsZero() {
+		rec.Time = time.Now()
+	}
+	t.accessMu.Lock()
+	defer t.accessMu.Unlock()
+	if len(t.access) < maxAccessRecords {
+		t.access = append(t.access, rec)
+		return
+	}
+	t.access[t.accessNext] = rec
+	t.accessNext = (t.accessNext + 1) % maxAccessRecords
+}
+
+// RecentAccess 返回最近访问，按时间从新到旧排列；只保留最近 maxAccessRecords 条。
+func (t *Tracker) RecentAccess() []AccessRecord {
+	if t == nil {
+		return nil
+	}
+	t.accessMu.Lock()
+	defer t.accessMu.Unlock()
+
+	n := len(t.access)
+	if n == 0 {
+		return nil
+	}
+	out := make([]AccessRecord, 0, n)
+	if n < maxAccessRecords {
+		for i := n - 1; i >= 0; i-- {
+			out = append(out, t.access[i])
+		}
+		return out
+	}
+	for i := 0; i < maxAccessRecords; i++ {
+		idx := (t.accessNext - 1 - i + maxAccessRecords) % maxAccessRecords
+		out = append(out, t.access[idx])
+	}
+	return out
 }
 
 // Snapshot 采样一次：顺带按距上次采样的字节增量算出瞬时速率与剩余时间。
