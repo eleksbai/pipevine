@@ -32,53 +32,44 @@ func main() {
 }
 
 func run() error {
+	// flag 只是运行参数的一次性覆盖，优先级 flag > 环境变量 > 默认值；
+	// 没有任何配置文件（见 internal/config 包注释）。
 	var (
-		configPath = flag.String("config", "config.yaml", "配置文件路径（只含运行参数）")
 		routesPath = flag.String("routes", "", "路由文件路径，覆盖 PIPEVINE_ROUTES 与 ./routes.json")
-		listen     = flag.String("listen", "", "监听地址，覆盖配置里的 listen")
-		cacheDir   = flag.String("cache-dir", "", "缓存根目录，覆盖配置里的 cache_dir")
+		listen     = flag.String("listen", "", "监听地址，覆盖 PIPEVINE_LISTEN")
+		cacheDir   = flag.String("cache-dir", "", "缓存根目录，覆盖 PIPEVINE_CACHE_DIR")
 		dump       = flag.Bool("dump", false, "只打印解析后的配置并退出（不监听、不落盘）")
-		logLevel   = flag.String("log-level", "info", "日志级别：debug / info / warn / error")
+		logLevel   = flag.String("log-level", "", "日志级别：debug / info / warn / error，覆盖 PIPEVINE_LOG_LEVEL")
 	)
 	flag.Parse()
 
-	level := slog.LevelInfo
-	switch *logLevel {
-	case "debug":
-		level = slog.LevelDebug
-	case "warn":
-		level = slog.LevelWarn
-	case "error":
-		level = slog.LevelError
-	}
-	log := logging.New(os.Stdout, level)
-
-	cfg, err := config.Load(*configPath, *routesPath)
+	cfg, mounts, err := config.Load(config.Overrides{
+		Listen:   *listen,
+		CacheDir: *cacheDir,
+		Routes:   *routesPath,
+		LogLevel: *logLevel,
+	})
 	if err != nil {
 		return err
 	}
-	if *listen != "" {
-		cfg.Listen = *listen
-	}
-	if *cacheDir != "" {
-		cfg.CacheDir = *cacheDir
-	}
+	log := logging.New(os.Stdout, cfg.LogLevel)
 
 	if *dump {
-		dumpConfig(cfg)
+		dumpConfig(cfg, mounts)
 		return nil
 	}
 
-	log.Info(fmt.Sprintf("下行带宽 %dKB/s 慢阈值 %dKB", cfg.Bandwidth>>10, cfg.SlowBytes()>>10))
-	log.Info("上游代理 " + cfg.ProxyDisplay())
+	log.Info(fmt.Sprintf("bandwidth %dKB/s, slow threshold %dKB", cfg.Bandwidth>>10, cfg.SlowBytes()>>10))
+	log.Info("upstream proxy " + cfg.ProxyDisplay())
 
-	srv, err := server.New(cfg, log)
+	srv, err := server.New(cfg, mounts, log)
 	if err != nil {
 		return err
 	}
 	defer srv.Close()
+	srv.PollRoutes()
 
-	// SIGHUP 热重载 routes.json：校验失败保留旧表，只打 warn。
+	// SIGHUP 是轮询之外的人工触发（想立刻生效、或不想等一个周期）：拒绝原因与落盘由 reload 自己记录。
 	hup := make(chan os.Signal, 1)
 	signal.Notify(hup, syscall.SIGHUP)
 	defer signal.Stop(hup)
@@ -193,15 +184,15 @@ func virtualIface(name string) bool {
 	return false
 }
 
-// dumpConfig 输出解析后的挂载点，便于改配置后干跑校验。
-func dumpConfig(cfg *config.Config) {
+// dumpConfig 输出解析后的运行参数与挂载点，便于改配置后干跑校验。
+func dumpConfig(cfg *config.Config, mounts []config.Mount) {
 	fmt.Printf("listen: %s\n", cfg.Listen)
 	fmt.Printf("routes: %s\n", cfg.RoutesPath)
 	fmt.Printf("cache_dir: %s\n", cfg.CacheDir)
 	if cfg.CacheTotalBytes > 0 {
 		fmt.Printf("cache_total: %d MiB\n", cfg.CacheTotalBytes>>20)
 	} else {
-		fmt.Printf("cache_total: 不限（不做配额淘汰）\n")
+		fmt.Printf("cache_total: unlimited (no quota eviction)\n")
 	}
 	fmt.Printf("metadata_ttl: %s\n", cfg.MetadataTTL.Duration())
 	fmt.Printf("fallback_cooldown: %s\n", cfg.FallbackCooldown.Duration())
@@ -209,11 +200,11 @@ func dumpConfig(cfg *config.Config) {
 	fmt.Printf("upstream_idle_timeout: %s\n", cfg.UpstreamIdleTimeout.Duration())
 	fmt.Printf("bandwidth: %dKB/s (slow threshold %dKB)\n", cfg.Bandwidth>>10, cfg.SlowBytes()>>10)
 	fmt.Printf("upstream_proxy: %s\n", cfg.ProxyDisplay())
-	fmt.Printf("mounts: %d\n", len(cfg.Mounts))
-	for i := range cfg.Mounts {
-		m := &cfg.Mounts[i]
+	fmt.Printf("mounts: %d\n", len(mounts))
+	for i := range mounts {
+		m := &mounts[i]
 		fmt.Printf("  - %s  %-4s  %-22s quota=%d MiB  ttl=%s  stale=%t  fallback=%t\n",
-			m.Path, m.Protocol, m.ID, cfg.Quota(m)>>20, m.MetadataTTL.Duration(), m.StaleOnError, m.FallbackOnNotFound)
+			m.Path, m.Protocol, m.ID, cfg.Quota(m, len(mounts))>>20, m.MetadataTTL.Duration(), m.StaleOnError, m.FallbackOnNotFound)
 		for _, u := range m.Bases {
 			fmt.Printf("      upstream: %s\n", u)
 		}

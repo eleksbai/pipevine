@@ -10,6 +10,9 @@ dist/
 /data/
 /cache/
 /logs/
+# 校验失败时吐出的「当前生效配置」证据
+/routes.inuse.json
+/logs/
 *.pid
 *.log
 .env

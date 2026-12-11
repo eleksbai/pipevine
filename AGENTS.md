@@ -15,15 +15,16 @@ go test ./...                                                       # 提交前�
 go test -race ./internal/fetch ./internal/upstream                  # 动了这两块才跑
 ```
 
+- 配置只有两类：运行参数 = 环境变量 `PIPEVINE_*`（同名 flag 逐值覆盖，优先级 flag > env > 默认，启动即冻结）；可修改的持久配置 = `routes.json`（唯一可热更新的文件）。**没有配置文件**，别再造一个 `-config` 或 yaml。
 - 用例失败即中止提交，由用户判断如何处理，不自行改用例。
-- 改配置字段或行为时同步更新 `docs/routing.md` 与 `README.md`，不留「文档说 A、代码做 B」。
+- 改运行参数时同步更新 `internal/config/env.go` 的变量表、`README.md` 与 `docs/routing.md`；改路由语义时改 `docs/routing.md`。不留「文档说 A、代码做 B」。
 
 ### 验证
 
 验证一律用自己的实例，**端口固定 `:46181`**，缓存目录固定 `./tmp/cache-46181`：
 
 ```bash
-./pipevine -config ./config.yaml -listen :46181 -cache-dir ./tmp/cache-46181 -log-level info
+PIPEVINE_LISTEN=:46181 PIPEVINE_CACHE_DIR=./tmp/cache-46181 PIPEVINE_LOG_LEVEL=info ./pipevine
 ```
 
 - `:6181` 是**别人正在跑的实例**：不重启、不 kill、不往它上面发任何请求。
@@ -42,7 +43,7 @@ go test -race ./internal/fetch ./internal/upstream                  # 动了这�
 
 代码只服务**当前**版本的配置与磁盘格式：删掉旧文件后能直接按新格式跑起来，就不要写迁移。
 
-- 不读旧格式（如 `config.yaml` 里还有 `mounts` 就导出成 `routes.json`）、不保留废弃字段的别名与双读、不识别或搬迁旧缓存目录（改了目录规则就是新目录，旧目录由人处理）；旧位置直接删掉，缺文件就报错。
+- 不读旧格式（运行参数已从 `config.yaml` 改成 `PIPEVINE_*` 环境变量：代码不再读任何 yaml，旧文件由人删）、不保留废弃字段的别名与双读、不识别或搬迁旧缓存目录（改了目录规则就是新目录，旧目录由人处理）；旧位置直接删掉，缺文件就报错。
 - 不写「兼容新旧两套」的抽象层、版本号字段、feature flag、`if legacy { ... }`。
 - 文档里的「迁移」章节只描述**人**要做的动作，不描述代码里的兼容逻辑。
 
@@ -50,10 +51,11 @@ go test -race ./internal/fetch ./internal/upstream                  # 动了这�
 
 错误一律显式失败，不用默认值、空实现、静默忽略把问题盖住。
 
-- 配置校验：**一次报完全部错误**（JSON Pointer 定位），任一错误即退出非 0。校验失败不启动、不降级、不带病服务。
+- 配置校验：**一次报完全部错误**（env 用变量名、routes.json 用 `mounts[i].字段` 定位），任一错误即退出非 0。校验失败不启动、不降级、不带病服务。
 - 缺字段不猜：`upstreams[].name` 不从 host 推导，`mount` 不从 `id` 反推；缺失就是错误。
 - 失败不伪装成功：不返回 200 假装完成，不用空 handler / 空响应替代真实错误，不 `catch` 后只打一行 debug 日志继续跑。
-- 热重载失败保留旧表可以，但必须返回错误并打 warn（这是「拒绝新配置」，不是「新配置坏了凑合用旧值」）。
+- 热重载失败保留旧表可以，但必须返回错误、打 warn，并把**当前生效那份**的原始字节吐成 `routes.inuse.json` 落进进程工作目录（固定名、覆盖写，只留最近一次证据；这是「拒绝新配置」，不是「新配置坏了凑合用旧值」）。同一份坏内容只判一次、只落一次。
+- 路由文件的生效机制是**按周期重读路径 + 连续两次内容一致才采纳**，不是文件监听：watch 描述符会随目录替换而失效、不在 NFS 与跨 bind mount 投递事件，坏了还是静默的。不要用 `size`/`mtime` 做门控——保留 mtime 的替换（`cp -p` / `rsync -t` / `tar -xp`）会永久漏检。
 - 不为了「更稳」加多级回退：源站失败切下一个源站是**设计特性**（有序主备 + 冷却窗口），不是可以随处复制的容错模板。
 - 「给旧数据」只能由显式配置开启（`routes.json` 的 `stale_on_error: true`），默认必须如实报错（502）。
 
@@ -76,7 +78,7 @@ go test -race ./internal/fetch ./internal/upstream                  # 动了这�
 - **持久化只走文件系统**：缓存对象、元数据、映射表都是普通文件；不引入数据库、KV 存储或外部服务。
 - **统计只在内存**：进程内计数器与任务表，重启即丢；不做历史曲线、跨重启聚合、指标导出。
 - **不设安全边界**：无认证、无授权、无加密、不做 TLS，假设能进内网即可信。缓存键合法性与 pip 回源白名单要保留——它们防的是把错文件发出去，不是鉴权。
-- **Go 单进程单二进制**：标准库 + `yaml.v3`，不引其它依赖；数据面、监控后台、热重载同进程同端口，不拆服务。
+- **Go 单进程单二进制**：**只用 Go 标准库，零第三方依赖**（`go.mod` 里没有 `require`，别加回来）；数据面、监控后台、热重载同进程同端口，不拆服务。
 - **Docker 单容器交付**：`CGO_ENABLED=0` 静态产物进 alpine，镜像内不放 go 工具链；运行时只有一个缓存卷。
 - **不兼容旧版本**：配置与磁盘格式不为旧格式留路径，见「一、不考虑迁移」。
 
@@ -84,7 +86,7 @@ go test -race ./internal/fetch ./internal/upstream                  # 动了这�
 
 | 改什么 | 去哪 |
 |---|---|
-| 配置字段与校验 | `internal/config` |
+| 运行参数（`PIPEVINE_*`）、routes.json 解析与校验、内容轮询 | `internal/config` |
 | 路由匹配、监控页分发、热重载 | `internal/server` |
 | 缓存落盘、元数据、内存清单、配额淘汰 | `internal/cache` |
 | 主备选择、冷却窗口、单飞下载 | `internal/upstream`、`internal/fetch` |

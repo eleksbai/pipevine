@@ -12,13 +12,14 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # ---- 写死的参数 ----
+# 运行参数只有一个来源：PIPEVINE_* 环境变量（flag 可一次性覆盖，见 internal/config/env.go）。
+# 没有配置文件——改这些值就改这里，然后重启进程。
 BIN=./pipevine
-CONFIG=./config.yaml
-LISTEN=:6181
-CACHE_DIR=./cache
-LOG_LEVEL=info
-# 回源代理（环境变量 PIPEVINE_PROXY）：只在进程环境里生效，不写进 config.yaml。
-# 写错 scheme 或端口会直接启动失败；想去掉代理就置 PROXY=""。
+export PIPEVINE_LISTEN=:6181
+export PIPEVINE_CACHE_DIR=./cache
+export PIPEVINE_LOG_LEVEL=info
+export PIPEVINE_ROUTES=./routes.json
+# 回源代理：只在进程环境里生效。写错 scheme 或端口会直接启动失败；想去掉代理就置 PROXY=""。
 PROXY=http://192.168.1.47:7897
 
 # 本机 Go 可能装在用户目录（未进系统 PATH）。
@@ -39,13 +40,9 @@ do_run() {
 		unset PIPEVINE_PROXY
 		echo "[pipevine] 回源直连（未设 PIPEVINE_PROXY）"
 	fi
-	# 实际启动命令（与下面 exec 完全一致）
-	echo "+ $BIN -config $CONFIG -listen $LISTEN -cache-dir $CACHE_DIR -log-level $LOG_LEVEL"
-	exec "$BIN" \
-		-config "$CONFIG" \
-		-listen "$LISTEN" \
-		-cache-dir "$CACHE_DIR" \
-		-log-level "$LOG_LEVEL"
+	# 实际启动命令：不带 flag，运行参数全部来自上面导出的 PIPEVINE_*
+	echo "+ $BIN  (listen $PIPEVINE_LISTEN, cache $PIPEVINE_CACHE_DIR, routes $PIPEVINE_ROUTES, log $PIPEVINE_LOG_LEVEL)"
+	exec "$BIN"
 }
 
 case "${1:-start}" in

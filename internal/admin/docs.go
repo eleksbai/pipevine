@@ -45,10 +45,17 @@ func (h *Handler) serveLlms(w http.ResponseWriter, r *http.Request) {
 	if info.CacheTotalBytes > 0 {
 		fmt.Fprintf(&b, "- 缓存总配额：%d 字节（各挂载点可单独覆盖）\n", info.CacheTotalBytes)
 	} else {
-		b.WriteString("- 缓存总配额：不限（不写 cache_total_bytes 时不做配额淘汰）\n")
+		b.WriteString("- 缓存总配额：不限（不设 `PIPEVINE_CACHE_TOTAL_BYTES` 时不做配额淘汰）\n")
 	}
 	b.WriteString("- 鉴权：无；只读；仅限内网\n")
-	fmt.Fprintf(&b, "- 挂载点：%d 个\n\n", len(mounts))
+	fmt.Fprintf(&b, "- 挂载点：%d 个\n", len(mounts))
+	fmt.Fprintf(&b, "- 路由文件：`%s`，生效于 %s（每 %s 检查一次内容，连续两次一致才生效）\n",
+		info.Routes.Path, info.Routes.LoadedAt.Format(time.RFC3339), info.Routes.PollInterval)
+	if info.Routes.LastError != "" {
+		fmt.Fprintf(&b, "- ⚠ 最近一次路由被拒绝，仍在用旧表：`%s` 生效（拒绝 %d 次，证据 `%s`）\n",
+			info.Routes.SHA256[:min(len(info.Routes.SHA256), 12)], info.Routes.Dumps, info.Routes.LastDump)
+	}
+	b.WriteString("\n")
 
 	b.WriteString("## 挂载点与客户端配置\n\n")
 	b.WriteString("| 客户端前缀 | 协议 | 缓存目录 | 配额 | 上游（按优先级） | 客户端配置 |\n")
@@ -79,6 +86,19 @@ func (h *Handler) serveLlms(w http.ResponseWriter, r *http.Request) {
 	}
 	b.WriteString("\n")
 
+	b.WriteString("## 配置\n\n")
+	b.WriteString("只有两类配置，没有第三个来源：\n")
+	b.WriteString("1. **运行参数**：全部来自环境变量 `PIPEVINE_*`，启动即冻结，改这些值要重启进程。" +
+		"同名命令行 flag（`-listen` / `-cache-dir` / `-routes` / `-log-level`）是一次性覆盖，优先级 flag > 环境变量 > 默认值。" +
+		"可选项：`PIPEVINE_LISTEN`、`PIPEVINE_CACHE_DIR`、`PIPEVINE_CACHE_TOTAL_BYTES`、`PIPEVINE_METADATA_TTL`、" +
+		"`PIPEVINE_FALLBACK_COOLDOWN`、`PIPEVINE_UPSTREAM_HEADER_TIMEOUT`、`PIPEVINE_UPSTREAM_IDLE_TIMEOUT`、" +
+		"`PIPEVINE_LOG_LEVEL`、`PIPEVINE_ROUTES`、`PIPEVINE_BANDWIDTH`、`PIPEVINE_PROXY`。" +
+		"显式给了非法值直接启动失败并一次列完全部错误，不静默回落成默认。\n")
+	b.WriteString("2. **路由映射**：`routes.json`，唯一可修改、可热更新的持久配置（字段契约见仓库 `docs/routing.md`）。" +
+		"进程按固定周期重读该路径（间隔见 overview 的 `routes.poll_interval`）：校验通过才换表，失败保留旧表；没写完的中间态（连续两次读到的内容不一致）不会进校验。\n")
+	b.WriteString("   被拒绝时在进程当前目录吐一份 `routes.inuse.json`——那是**正在生效**那份的原始字节，" +
+		"用来对照你改坏的文件；原因同时记进日志与本页页头。等不及一个周期就 `kill -HUP <pid>` 或 `POST /admin/routes/reload`。\n\n")
+
 	b.WriteString("## 缓存语义\n\n")
 	b.WriteString("- 响应头 `X-Pipevine-Cache`：`hit`（本地有效副本）、`miss`（本次回源并写盘）、`stale`（上游失败退回旧副本；**当前代码总是这样**，配置里的 `stale_on_error` 已解析但尚未生效）、`bypass`（HEAD / Range / 条件请求透传，不落盘）。\n")
 	b.WriteString("- 上面四值是**判定**（这次准备怎么给），只写响应头；监控接口与访问日志 END 行的 `state` 是**终态**（最后真给成了什么，见下节词表），两者不是同一套词。\n")
@@ -96,7 +116,7 @@ func (h *Handler) serveLlms(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("| `GET /admin/api/catalog?mount=<挂载点>` | 指定挂载点的缓存对象清单（JSON）；不写 mount 返回全部。对象按最近访问降序，单挂载点最多 1000 条，计数为全量 |\n")
 	b.WriteString("| `GET /llms.txt` | 本文 |\n")
 	b.WriteString("| `GET /capabilities.txt` | 机器可读能力清单 |\n")
-	b.WriteString("| `POST /admin/routes/reload` | 重新读取 routes.json；校验失败保留旧表并返回 400。唯一的写接口 |\n\n")
+	b.WriteString("| `POST /admin/routes/reload` | 手动重读并校验 routes.json（日常改动由周期检查自动完成，这条用来立即生效或拿错误列表）；校验失败保留旧表、吐 `routes.inuse.json` 并返回 400。唯一的写接口 |\n\n")
 
 	b.WriteString("### 状态词\n\n")
 	b.WriteString("- 过程态（只出现在 `clients[]` / `downloads[]` 的进行中行）：`running`（已登记、还没判定）、`refetching`（本请求发起上游下载）、`revalidating`（副本过期，带 ETag 复验）、`waiting`（单飞复用他人下载）、`bypassing`（HEAD / Range / 条件请求透传）、`stale_serving`（上游失败，正在发旧副本）。\n")
@@ -105,6 +125,8 @@ func (h *Handler) serveLlms(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("- 计数口径：`hits` = `hit` + `hit_revalidated`，`misses` = `miss_fetched` + `served_stale`，`fails` = `upstream_error` + `not_found` + `local_error`，`aborts` = `client_abort`；`bypass` 与 `bad_request` 两边都不计，命中率按 `hits / (hits + misses + fails)`。\n\n")
 
 	b.WriteString("### overview JSON 字段\n\n")
+	b.WriteString("- `routes`：当前生效的路由文件状态——`path`、`loaded_at`、`sha256`、`poll_interval`、`mount_count`；" +
+		"最近一次被拒绝时另有 `last_error`（原因全文，可能多行）、`last_dump`（吐出的生效配置路径）、`dumps`（累计拒绝次数）；新配置生效或文件改回生效那份后 `last_error` 清空，后两者留作历史。\n")
 	b.WriteString("- `disk`：缓存目录所在文件系统的 `path`、`total_bytes`、`free_bytes`（非特权可用空间）、`used_percent`（保留一位小数）、`warning`（`used_percent > 90` 且 `free_bytes < 10 GiB`）。\n")
 	b.WriteString("- `mounts[]`：`path`、`protocol`、`dir`、`used_bytes`、`quota_bytes`、`upstreams[]`、`metadata_ttl`、`stale_on_error`、`packages`（去重包名数）、`hits` / `misses` / `fails` / `aborts`（本次运行）、`bytes_served` / `upstream_bytes`（本次运行）、`client_tasks` / `download_tasks`、`client_rate` / `download_rate`（字节/秒）。\n")
 	b.WriteString("- `clients[]`：正在进行的客户端请求，`state` 是过程态词；`client` 是客户端 IP，`label` 是包名@版本（pip）或仓库内路径（apt），`uri` 是请求路径，`bytes` / `total` / `rate` / `eta_seconds` 是传输进度。\n")
@@ -132,7 +154,8 @@ func (h *Handler) serveLlms(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("4. 速率是监控页轮询间隔内的瞬时值：首次采样用平均速率，之后用两次采样的增量；`eta_seconds` 为负数表示总长度未知或速率为 0。\n")
 	b.WriteString("5. 页面不保存历史曲线，不能当账单或流量审计使用；需要长期数据请自己采集 `/admin/api/overview`。\n")
 	b.WriteString("6. 服务无鉴权、无 TLS，只应部署在内网；不要把它暴露到公网。\n")
-	b.WriteString("7. 新增/调整挂载点：修改 `routes.json`（字段契约见仓库 `docs/routing.md`），再 `POST /admin/routes/reload` 或 `kill -HUP <pid>`。\n")
+	b.WriteString("7. 新增/调整挂载点：只改 `routes.json`（字段契约见仓库 `docs/routing.md`），保存后由周期检查自动校验并热重载；" +
+		"校验不过不会生效，旧表继续服务，进程当前目录会吐 `routes.inuse.json`（当前生效那份的原始字节）。运行参数在 `PIPEVINE_*`，改了要重启。\n")
 	b.WriteString("8. 最近完成任务只在内存里保留 100 条，重启清空；需要长期记录请自己采集 overview 的 `finished[]`。\n")
 	b.WriteString("9. npm / go / docker 尚未实现；当前只有 pip 与 apt。\n\n")
 
@@ -163,7 +186,7 @@ func (h *Handler) serveCapabilities(w http.ResponseWriter, r *http.Request) {
 	sortMounts(mounts)
 	usages, err := h.mountUsages(mounts)
 	if err != nil {
-		h.src.Log().Warn("统计缓存目录占用失败", "err", err)
+		h.src.Log().Warn("scan cache usage failed", "err", err)
 		httpx.Error(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
@@ -176,6 +199,15 @@ func (h *Handler) serveCapabilities(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&b, "listen=%s\n", info.Listen)
 	fmt.Fprintf(&b, "cache_dir=%s\n", info.CacheDir)
 	fmt.Fprintf(&b, "cache_total_bytes=%d\n", info.CacheTotalBytes)
+	b.WriteString("runtime_params=env:PIPEVINE_* (no config file; same-name flags override per value)\n")
+	// 拒绝原因可能多行，这里只给单行摘要，全文在 overview 的 routes.last_error。
+	fmt.Fprintf(&b, "routes_file=%s routes_reload=poll routes_stability=two_consecutive_reads routes_poll_interval=%s routes_loaded_at=%s routes_sha256=%s\n",
+		info.Routes.Path, info.Routes.PollInterval,
+		info.Routes.LoadedAt.UTC().Format(time.RFC3339), info.Routes.SHA256)
+	if info.Routes.LastError != "" {
+		fmt.Fprintf(&b, "routes_last_rejected=true dumps=%d in_use_dump=%s\n",
+			info.Routes.Dumps, info.Routes.LastDump)
+	}
 	fmt.Fprintf(&b, "uptime_seconds=%d\n", int64(time.Since(info.StartedAt).Seconds()))
 	fmt.Fprintf(&b, "mounts=%d\n", len(mounts))
 	for i, m := range mounts {

@@ -30,6 +30,20 @@ type Info struct {
 	CacheTotalBytes int64
 	Bandwidth       int64
 	StartedAt       time.Time
+	Routes          RoutesState
+}
+
+// RoutesState 是路由文件（routes.json）的生效状态：什么时候生效的、当前是哪一份、
+// 最近一次被拒绝的原因与落盘证据。由 server 提供，随热重载整体替换。
+type RoutesState struct {
+	Path         string    `json:"path"`
+	LoadedAt     time.Time `json:"loaded_at"`
+	SHA256       string    `json:"sha256"`
+	PollInterval string    `json:"poll_interval"`
+	LastError    string    `json:"last_error,omitempty"`
+	LastDump     string    `json:"last_dump,omitempty"`
+	Dumps        int       `json:"dumps"`
+	MountCount   int       `json:"mount_count"`
 }
 
 // Mount 是一个挂载点及其缓存区；Alias 用于读取内存缓存清单。
@@ -121,7 +135,7 @@ func (h *Handler) mountUsages(mounts []Mount) ([]int64, error) {
 		}
 		n, err := m.Alias.DirUsage()
 		if err != nil {
-			return nil, fmt.Errorf("统计 %s 目录占用失败: %w", m.Path, err)
+			return nil, fmt.Errorf("cache usage scan failed for %s: %w", m.Path, err)
 		}
 		h.usage.put(m.Path, n)
 		out[i] = n
@@ -153,7 +167,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case p == "/capabilities.txt":
 		h.serveCapabilities(w, r)
 	default:
-		httpx.Error(w, http.StatusNotFound, "未知管理路径: %s", p)
+		httpx.Error(w, http.StatusNotFound, "unknown admin path: %s", p)
 	}
 }
 
@@ -180,6 +194,7 @@ type Overview struct {
 	CacheDir        string           `json:"cache_dir"`
 	CacheTotalBytes int64            `json:"cache_total_bytes"`
 	Bandwidth       int64            `json:"bandwidth"`
+	Routes          RoutesState      `json:"routes"`
 	Disk            DiskView         `json:"disk"`
 	Totals          Totals           `json:"totals"`
 	Mounts          []MountView      `json:"mounts"`
@@ -282,6 +297,7 @@ func (h *Handler) serveOverview(w http.ResponseWriter, r *http.Request) {
 		CacheDir:        info.CacheDir,
 		CacheTotalBytes: info.CacheTotalBytes,
 		Bandwidth:       info.Bandwidth,
+		Routes:          info.Routes,
 		Disk:            disk,
 		Clients:         snap.Clients,
 		Downloads:       snap.Downloads,
@@ -301,7 +317,7 @@ func (h *Handler) serveOverview(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(mounts, func(i, j int) bool { return mounts[i].Path < mounts[j].Path })
 	usages, err := h.mountUsages(mounts)
 	if err != nil {
-		h.src.Log().Warn("统计缓存目录占用失败", "err", err)
+		h.src.Log().Warn("scan cache usage failed", "err", err)
 		httpx.Error(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
@@ -496,7 +512,7 @@ func (h *Handler) serveCatalog(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !found {
-			httpx.Error(w, http.StatusBadRequest, "未知挂载点: %s", want)
+			httpx.Error(w, http.StatusBadRequest, "unknown mount: %s", want)
 			return
 		}
 	}
@@ -504,7 +520,7 @@ func (h *Handler) serveCatalog(w http.ResponseWriter, r *http.Request) {
 	resp := CatalogResponse{GeneratedAt: time.Now(), Mounts: make([]CatalogMount, 0, len(mounts))}
 	usages, err := h.mountUsages(mounts)
 	if err != nil {
-		h.src.Log().Warn("统计缓存目录占用失败", "err", err)
+		h.src.Log().Warn("scan cache usage failed", "err", err)
 		httpx.Error(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
@@ -534,12 +550,12 @@ func (h *Handler) catalogMount(m Mount, used int64) CatalogMount {
 func (h *Handler) serveReload(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", "POST")
-		httpx.Error(w, http.StatusMethodNotAllowed, "热重载只接受 POST")
+		httpx.Error(w, http.StatusMethodNotAllowed, "reload accepts POST only")
 		return
 	}
+	// 拒绝原因已由 reload 记录并落盘（routes.inuse.json 证据），这里只回给调用方，不重复打日志。
 	if err := h.src.ReloadRoutes(); err != nil {
-		h.src.Log().Warn("重载路由失败，继续使用旧路由表", "err", err)
-		httpx.Error(w, http.StatusBadRequest, "路由文件校验失败:\n%v", err)
+		httpx.Error(w, http.StatusBadRequest, "routes rejected:\n%v", err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
@@ -553,7 +569,7 @@ func allowGet(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	w.Header().Set("Allow", "GET, HEAD")
-	httpx.Error(w, http.StatusMethodNotAllowed, "只支持 GET / HEAD")
+	httpx.Error(w, http.StatusMethodNotAllowed, "GET / HEAD only")
 	return false
 }
 

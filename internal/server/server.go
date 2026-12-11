@@ -43,6 +43,10 @@ type Server struct {
 	routesPath string
 	reloadMu   sync.Mutex
 
+	// loaded 是最后一次成功生效的路由文件（原始字节），status 是它的监控视图。
+	loaded atomic.Pointer[loadedRoutes]
+	status atomic.Pointer[routesStatus]
+
 	tracker *stats.Tracker
 	admin   *admin.Handler
 	started time.Time
@@ -51,8 +55,11 @@ type Server struct {
 	cancel context.CancelFunc
 }
 
-// New 按配置装配挂载点。
-func New(cfg *config.Config, log *slog.Logger) (*Server, error) {
+// New 按运行参数与挂载点装配数据面。
+//
+// 挂载点由调用方从 config.Load 拿到：它是 routes.json 的解析结果，会随热重载替换，
+// 不存在 Config 里（Config 是启动即冻结的运行参数）。
+func New(cfg *config.Config, mounts []config.Mount, log *slog.Logger) (*Server, error) {
 	store, err := cache.Open(cfg.CacheDir, log)
 	if err != nil {
 		return nil, err
@@ -71,40 +78,21 @@ func New(cfg *config.Config, log *slog.Logger) (*Server, error) {
 		ctx:        ctx,
 		cancel:     cancel,
 	}
+	s.status.Store(&routesStatus{path: cfg.RoutesPath})
 	s.dl = fetch.New(ctx, cfg.UpstreamIdleTimeout.Duration(), tracker)
 	s.admin = admin.New(s)
-	if err := s.applyMounts(cfg.Mounts); err != nil {
+	if err := s.applyMounts(mounts); err != nil {
 		cancel()
 		return nil, err
 	}
+	s.markLoaded(cfg.RoutesRaw, s.started)
 	return s, nil
-}
-
-// ReloadRoutes 重新读取 routes.json，校验通过后原子替换路由表。
-//
-// 不做文件监听：半写入的中间状态容易读到，改为写完后显式调用。
-// 校验或构建失败时旧表继续服务，错误原样返回给调用方（SIGHUP / 管理接口）。
-func (s *Server) ReloadRoutes() error {
-	s.reloadMu.Lock()
-	defer s.reloadMu.Unlock()
-
-	mounts, err := config.LoadRoutes(s.routesPath)
-	if err != nil {
-		return err
-	}
-	s.cfg.FillMountDefaults(mounts)
-	if err := s.applyMounts(mounts); err != nil {
-		return err
-	}
-	s.log.Info(fmt.Sprintf("routes reloaded: %s (%d mount)", s.routesPath, len(mounts)))
-	return nil
 }
 
 // applyMounts 用给定挂载点重建路由表；全部构建成功后才原子替换。
 func (s *Server) applyMounts(mounts []config.Mount) error {
-	n := int64(len(mounts))
-	if n == 0 {
-		return fmt.Errorf("没有挂载点")
+	if len(mounts) == 0 {
+		return fmt.Errorf("no mount")
 	}
 
 	routes := make([]route, 0, len(mounts))
@@ -112,10 +100,7 @@ func (s *Server) applyMounts(mounts []config.Mount) error {
 		m := &mounts[i]
 
 		// 配额：显式配置优先，否则在挂载点间均分总配额；总配额为 0 表示不限，quota=0 时不做淘汰。
-		quota := m.QuotaBytes
-		if quota <= 0 {
-			quota = s.cfg.CacheTotalBytes / n
-		}
+		quota := s.cfg.Quota(m, len(mounts))
 		alias, err := s.store.Alias(m.Protocol, m.ID, quota)
 		if err != nil {
 			return err
@@ -139,7 +124,7 @@ func (s *Server) applyMounts(mounts []config.Mount) error {
 		case config.ProtocolApt:
 			h = apt.New(m, alias, pool, s.dl, s.tracker, m.MetadataTTL.Duration(), s.slow, s.log)
 		default:
-			return fmt.Errorf("未知协议 %q", m.Protocol)
+			return fmt.Errorf("unknown protocol %q", m.Protocol)
 		}
 
 		routes = append(routes, route{path: m.Path, handler: h, mount: m, alias: alias})
@@ -191,7 +176,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.serveLocal(w, r, func(w http.ResponseWriter) {
-		httpx.Error(w, http.StatusNotFound, "未知挂载点: %s", p)
+		httpx.Error(w, http.StatusNotFound, "unknown mount: %s", p)
 	})
 }
 
@@ -224,6 +209,7 @@ func (s *Server) Info() admin.Info {
 		CacheTotalBytes: s.cfg.CacheTotalBytes,
 		Bandwidth:       s.cfg.Bandwidth,
 		StartedAt:       s.started,
+		Routes:          s.RoutesState(),
 	}
 }
 

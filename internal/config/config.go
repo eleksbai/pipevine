@@ -1,18 +1,19 @@
 // Package config 负责加载与校验 Pipevine 的配置。
 //
-// 配置分两份：config.yaml 只放运行参数，routes.json 只放「挂载点 → 上游」映射；
-// 代码不内置任何上游地址（见设计文档 2.2）。
+// 只有两类配置，不多不少：
+//
+//  1. 运行参数——全部来自环境变量（PIPEVINE_*，可被同名 flag 一次性覆盖），启动即冻结。
+//     没有配置文件：改运行参数要重启进程。见 env.go。
+//  2. 路由映射——routes.json 是「挂载点 → 上游」的唯一来源，可修改、可热更新，
+//     由内容轮询自动重载（见 routes.go 与 poll.go）。代码不内置任何上游地址（见设计文档 2.2）。
 package config
 
 import (
-	"fmt"
+	"log/slog"
 	"net/url"
 	"os"
-	"strconv"
-	"strings"
+	"path/filepath"
 	"time"
-
-	"gopkg.in/yaml.v3"
 )
 
 // 协议名，同时是缓存目录的第一层分区名。
@@ -24,28 +25,8 @@ const (
 // DefaultBandwidth 是下行带宽的默认估算值（200KB/s），只影响访问日志的慢阈值。
 const DefaultBandwidth int64 = 200 << 10
 
-// Duration 支持 YAML 中的 "300s" / "5m" 写法，也接受纯数字（按秒解释）。
+// Duration 支持 "300s" / "5m" 写法，也接受纯数字（按秒解释）。
 type Duration time.Duration
-
-// UnmarshalYAML 实现 yaml.Unmarshaler。
-func (d *Duration) UnmarshalYAML(value *yaml.Node) error {
-	var s string
-	if err := value.Decode(&s); err == nil {
-		v, err := time.ParseDuration(strings.TrimSpace(s))
-		if err != nil {
-			return fmt.Errorf("无效时长 %q: %w", s, err)
-		}
-		*d = Duration(v)
-		return nil
-	}
-
-	var secs float64
-	if err := value.Decode(&secs); err != nil {
-		return fmt.Errorf("时长需为字符串（如 30s）或秒数")
-	}
-	*d = Duration(time.Duration(secs * float64(time.Second)))
-	return nil
-}
 
 // Duration 返回标准库时长。
 func (d Duration) Duration() time.Duration { return time.Duration(d) }
@@ -71,81 +52,92 @@ type Mount struct {
 	Bases []*url.URL
 }
 
-// Config 是全局配置。
+// Config 是运行参数，全部在启动时确定，之后不再变化。
 type Config struct {
-	Listen string `yaml:"listen"`
+	Listen string
 	// CacheDir 是缓存根目录，内部按 <协议>/<别名>/ 分区。
-	CacheDir string `yaml:"cache_dir"`
+	CacheDir string
 	// CacheTotalBytes 是所有别名共享的缓存上限，未单独配置配额的别名均分。
 	// 0 表示不限制：不填就是 0，此时任何挂载点都不做配额淘汰。
-	CacheTotalBytes int64 `yaml:"cache_total_bytes"`
+	CacheTotalBytes int64
 	// MetadataTTL 是可变对象（pip 索引页、apt Release/Packages）的缓存有效期。
-	MetadataTTL Duration `yaml:"metadata_ttl"`
+	MetadataTTL Duration
 	// FallbackCooldown 是上游失败后的冷却窗口。
-	FallbackCooldown Duration `yaml:"fallback_cooldown"`
+	FallbackCooldown Duration
 	// UpstreamHeaderTimeout 是等待上游响应头的超时。
-	UpstreamHeaderTimeout Duration `yaml:"upstream_header_timeout"`
+	UpstreamHeaderTimeout Duration
 	// UpstreamIdleTimeout 是上游传输中断（长时间无字节）的判定阈值。
-	UpstreamIdleTimeout Duration `yaml:"upstream_idle_timeout"`
+	UpstreamIdleTimeout Duration
+	// LogLevel 是日志级别，来自 PIPEVINE_LOG_LEVEL / -log-level。
+	LogLevel slog.Level
 	// Bandwidth 是下行带宽估算（字节/秒），只用于访问日志的快慢判定，
 	// 来自环境变量 PIPEVINE_BANDWIDTH，默认 200KB/s。
-	Bandwidth int64 `yaml:"-"`
+	Bandwidth int64
 	// UpstreamProxy 是回源使用的 HTTP 代理，来自环境变量 PIPEVINE_PROXY。
 	// nil 表示直连：不读 HTTP_PROXY / HTTPS_PROXY / NO_PROXY，
 	// 避免环境里遗留的代理设置让回源悄悄绕路。
-	UpstreamProxy *url.URL `yaml:"-"`
-	// Mounts 是挂载点清单，只来自 routes.json（yaml 不提供该段）。
-	Mounts []Mount `yaml:"-"`
+	UpstreamProxy *url.URL
 
-	// RoutesPath 是实际加载的路由文件路径，热重载与 -dump 使用（不参与 yaml 输入）。
-	RoutesPath string `yaml:"-"`
+	// RoutesPath 是实际加载的路由文件路径，热重载、内容轮询与 -dump 使用。
+	RoutesPath string
+	// RoutesRaw 是启动时那份路由文件的原始字节，用于给「当前生效配置」建立初值：
+	// 首次热重载失败时也要有东西可落盘。加载成功后不被热重载更新。
+	RoutesRaw []byte
 }
 
-// Default 返回默认配置，用于填充缺省项。
+// Default 是运行参数默认值的唯一出处：环境变量与 flag 只覆盖被显式提供的那几项。
 func Default() Config {
 	return Config{
 		Listen:                ":6181",
 		CacheDir:              "./cache",
-		CacheTotalBytes:       0, // 默认不限制，配了 cache_total_bytes 才淘汰
+		CacheTotalBytes:       0, // 默认不限制，配了才淘汰
 		MetadataTTL:           Duration(5 * time.Minute),
 		FallbackCooldown:      Duration(30 * time.Second),
 		UpstreamHeaderTimeout: Duration(30 * time.Second),
 		UpstreamIdleTimeout:   Duration(60 * time.Second),
+		LogLevel:              slog.LevelInfo,
 		Bandwidth:             DefaultBandwidth,
 	}
 }
 
-// Load 读取运行参数（config.yaml）与路由映射（routes.json）。
+// Load 读取运行参数（环境变量 + flag 覆盖）与 routes.json，返回配置与挂载点。
 //
-// 两者职责固定：yaml 只放运行参数，路由文件是映射的唯一来源（查找顺序见 RoutesPath）。
-// 任一文件缺失或校验失败即返回错误，不做回退。
-func Load(configPath, routesPath string) (*Config, error) {
-	raw, err := os.ReadFile(configPath)
-	if err != nil {
-		return nil, fmt.Errorf("读取配置 %s: %w", configPath, err)
-	}
-
+// env 与路由文件的两类错误合并成一份列表一次报完（AGENTS.md「二」）。
+// 任一定位失败即返回错误，调用方必须退出，不做回退；首次加载失败时
+// 不存在「正在使用的配置」，因此不会吐出任何文件。
+func Load(ov Overrides) (*Config, []Mount, error) {
 	cfg := Default()
-	if err := yaml.Unmarshal(raw, &cfg); err != nil {
-		return nil, fmt.Errorf("解析配置 %s: %w", configPath, err)
+	errs := &Issues{Source: "env"}
+	loadRuntime(ov, &cfg, errs)
+
+	path := RoutesPath(ov.Routes)
+	cfg.RoutesPath = path
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		errs.Add(EnvRoutes, "read routes file %s: %v", path, err)
+		return nil, nil, errs.Err()
 	}
-	if err := cfg.normalizeRuntime(); err != nil {
-		return nil, err
+	mounts, perr := ParseRoutes(path, raw)
+	if perr != nil {
+		errs.AbsorbErr(filepath.Base(path), perr)
+		return nil, nil, errs.Err()
+	}
+	if errs.Len() > 0 {
+		// env 有错但路由没错时也走到这里：一次把两边都报完，不先服务带病的配置。
+		return nil, nil, errs.Err()
 	}
 
-	path := RoutesPath(routesPath)
-	cfg.RoutesPath = path
-	mounts, err := LoadRoutes(path)
-	if err != nil {
-		return nil, err
-	}
 	cfg.FillMountDefaults(mounts)
-	cfg.Mounts = mounts
-	return &cfg, nil
+	cfg.RoutesRaw = raw
+	return &cfg, mounts, nil
 }
 
 // FillMountDefaults 把挂载点未显式配置的索引页 TTL 回落到全局值。
 // 热重载路径也会调用它，避免两处各写一份默认值。
+//
+// 全局值来自 PIPEVINE_METADATA_TTL，进程生命周期内不变，所以热重载后
+// 省略 index_ttl 的挂载点始终继承启动时那个值——要改 TTL 就重启，或在挂载点上写 index_ttl。
 func (c *Config) FillMountDefaults(mounts []Mount) {
 	for i := range mounts {
 		if mounts[i].MetadataTTL <= 0 {
@@ -154,49 +146,11 @@ func (c *Config) FillMountDefaults(mounts []Mount) {
 	}
 }
 
-// normalizeRuntime 归一化运行参数（不含挂载点）。
-func (c *Config) normalizeRuntime() error {
-	if c.Listen == "" {
-		c.Listen = ":6181"
-	}
-	if c.CacheDir == "" {
-		return fmt.Errorf("cache_dir 不能为空")
-	}
-	if c.CacheTotalBytes < 0 {
-		return fmt.Errorf("cache_total_bytes 不能为负（不写或写 0 表示不限制）")
-	}
-	if c.MetadataTTL <= 0 {
-		c.MetadataTTL = Duration(5 * time.Minute)
-	}
-	if c.FallbackCooldown <= 0 {
-		c.FallbackCooldown = Duration(30 * time.Second)
-	}
-	if c.UpstreamHeaderTimeout <= 0 {
-		c.UpstreamHeaderTimeout = Duration(30 * time.Second)
-	}
-	if c.UpstreamIdleTimeout <= 0 {
-		c.UpstreamIdleTimeout = Duration(60 * time.Second)
-	}
-	bw, err := parseBandwidth(os.Getenv("PIPEVINE_BANDWIDTH"))
-	if err != nil {
-		return err
-	}
-	if bw > 0 {
-		c.Bandwidth = bw
-	}
-	proxy, err := parseProxy(os.Getenv("PIPEVINE_PROXY"))
-	if err != nil {
-		return err
-	}
-	c.UpstreamProxy = proxy
-	return nil
-}
-
 // ProxyDisplay 返回脱敏后的回源代理描述，供日志与 -dump 使用。
 // 代理 URL 里的密码以 ****** 代替，避免写进日志。
 func (c *Config) ProxyDisplay() string {
 	if c.UpstreamProxy == nil {
-		return "直连（不读 HTTP_PROXY / HTTPS_PROXY）"
+		return "direct (HTTP_PROXY / HTTPS_PROXY are not read)"
 	}
 	u := c.UpstreamProxy
 	if u.User != nil {
@@ -206,79 +160,23 @@ func (c *Config) ProxyDisplay() string {
 }
 
 // Quota 计算该挂载点的缓存配额：显式配置优先；全局上限为 0 表示不限制
-// （返回 0，不做任何淘汰），否则按总容量在挂载点间均分。
-func (c *Config) Quota(m *Mount) int64 {
+// （返回 0，不做任何淘汰），否则按总容量在 n 个挂载点间均分。
+//
+// n 由调用方给出——挂载点数量属于路由层，不在 Config 里留副本，
+// 否则热重载后这里的数字会与真实表脱节。
+func (c *Config) Quota(m *Mount, n int) int64 {
 	if m.QuotaBytes > 0 {
 		return m.QuotaBytes
 	}
 	if c.CacheTotalBytes <= 0 {
 		return 0
 	}
-	n := int64(len(c.Mounts))
-	if n == 0 {
+	if n <= 0 {
 		return c.CacheTotalBytes
 	}
-	return c.CacheTotalBytes / n
+	return c.CacheTotalBytes / int64(n)
 }
 
 // SlowBytes 是访问日志的慢阈值：带宽 × 2s（默认 400KB）。
 // 命中对象超过它才多打一行 REQ，否则一行写完。
 func (c *Config) SlowBytes() int64 { return 2 * c.Bandwidth }
-
-// parseProxy 解析 PIPEVINE_PROXY，空值表示直连（返回 nil）。
-// 只接受 http / https：socks5 需要额外拨号器，未接入。
-func parseProxy(s string) (*url.URL, error) {
-	raw := strings.TrimSpace(s)
-	if raw == "" {
-		return nil, nil
-	}
-	if !strings.Contains(raw, "://") {
-		return nil, fmt.Errorf("PIPEVINE_PROXY %q 缺少 scheme（写 http://127.0.0.1:7897）", raw)
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("PIPEVINE_PROXY %q 无法解析: %w", raw, err)
-	}
-	switch u.Scheme {
-	case "http", "https":
-	default:
-		return nil, fmt.Errorf("PIPEVINE_PROXY %q 只支持 http / https 代理（socks5 未接入）", raw)
-	}
-	if u.Host == "" {
-		return nil, fmt.Errorf("PIPEVINE_PROXY %q 缺少主机（写 http://127.0.0.1:7897）", raw)
-	}
-	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-		return nil, fmt.Errorf("PIPEVINE_PROXY %q 只能是 scheme://[user:pass@]host:port，不能带路径、查询串或片段", raw)
-	}
-	return u, nil
-}
-
-// parseBandwidth 解析 PIPEVINE_BANDWIDTH，接受 200KB / 512KB / 2MB，KB/MB 按 1024 进制。
-// 空值返回 0（表示不覆盖默认值）。
-func parseBandwidth(s string) (int64, error) {
-	raw := strings.TrimSpace(s)
-	if raw == "" {
-		return 0, nil
-	}
-
-	v := strings.ToUpper(strings.ReplaceAll(raw, " ", ""))
-	mult := int64(1)
-	switch {
-	case strings.HasSuffix(v, "KB"):
-		mult, v = 1<<10, strings.TrimSuffix(v, "KB")
-	case strings.HasSuffix(v, "MB"):
-		mult, v = 1<<20, strings.TrimSuffix(v, "MB")
-	case strings.HasSuffix(v, "GB"):
-		mult, v = 1<<30, strings.TrimSuffix(v, "GB")
-	case strings.HasSuffix(v, "B"):
-		v = strings.TrimSuffix(v, "B")
-	default:
-		return 0, fmt.Errorf("PIPEVINE_BANDWIDTH %q 缺少单位（写 200KB / 512KB / 2MB）", raw)
-	}
-
-	n, err := strconv.ParseFloat(v, 64)
-	if err != nil || n <= 0 {
-		return 0, fmt.Errorf("PIPEVINE_BANDWIDTH %q 无法解析（写 200KB / 512KB / 2MB）", raw)
-	}
-	return int64(n * float64(mult)), nil
-}

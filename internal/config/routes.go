@@ -1,7 +1,8 @@
 // 本文件实现 routes.json 的解析与校验。
 //
-// routes.json 是「客户端路径前缀 ↔ 上游源站」映射的唯一来源：config.yaml 只留运行参数，
-// 不读也不转换 yaml 里的 mounts（见 docs/routing.md 第 10 节）。
+// routes.json 是「客户端路径前缀 ↔ 上游源站」映射的唯一来源，也是本项目唯一可修改的
+// 持久配置：运行参数一律来自环境变量（见 env.go），不读也不转换任何配置文件里的 mounts
+// （见 docs/routing.md 第 10 节）。
 package config
 
 import (
@@ -51,34 +52,26 @@ func RoutesPath(explicit string) string {
 	if p := strings.TrimSpace(explicit); p != "" {
 		return p
 	}
-	if p := strings.TrimSpace(os.Getenv("PIPEVINE_ROUTES")); p != "" {
+	if p := strings.TrimSpace(os.Getenv(EnvRoutes)); p != "" {
 		return p
 	}
 	return DefaultRoutesPath
 }
 
-// LoadRoutes 读取并校验 routes.json，返回挂载点（顺序与文件一致）。
-func LoadRoutes(path string) ([]Mount, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("读取路由 %s: %w", path, err)
-	}
-	return ParseRoutes(path, raw)
-}
-
 // ParseRoutes 解析并校验路由文件内容。
 //
-// 语义错误一次全部报出，每条带 JSON Pointer（mounts[1].upstreams[0].url），
-// 便于直接映射到 WebUI 表单字段；未知键忽略，不做严格字段校验。
+// 语义错误一次全部报出，每条带定位（mounts[1].upstreams[0].url），便于直接映射到
+// 表单字段或编辑器行号；未知键忽略，不做严格字段校验。
+// 返回的错误是 *ConfigError，调用方可以逐条枚举。
 func ParseRoutes(path string, raw []byte) ([]Mount, error) {
 	var f routesFile
 	if err := json.Unmarshal(raw, &f); err != nil {
-		return nil, fmt.Errorf("%s: 解析失败: %w", filepath.Base(path), err)
+		return nil, fmt.Errorf("%s: invalid JSON: %w", filepath.Base(path), err)
 	}
 
-	errs := &routeErrors{file: filepath.Base(path)}
+	errs := &Issues{Source: filepath.Base(path)}
 	if len(f.Mounts) == 0 {
-		errs.add("mounts", "至少需要一个挂载点")
+		errs.Add("mounts", "at least one mount is required")
 	}
 
 	seenMount := make(map[string]int, len(f.Mounts))
@@ -90,17 +83,17 @@ func ParseRoutes(path string, raw []byte) ([]Mount, error) {
 
 		proto := strings.TrimSpace(rm.Protocol)
 		if proto != ProtocolPip && proto != ProtocolApt {
-			errs.add(ptr+".protocol", "只能是 pip 或 apt，收到 %q", rm.Protocol)
+			errs.Add(ptr+".protocol", "must be pip or apt, got %q", rm.Protocol)
 			continue
 		}
 
 		mpath := strings.TrimSpace(rm.Mount)
 		if !validMountPath(mpath) {
-			errs.add(ptr+".mount", "需以 / 开头和结尾、无空段、字符集 [A-Za-z0-9._/-]，收到 %q", rm.Mount)
+			errs.Add(ptr+".mount", "must start and end with /, no empty segment, charset [A-Za-z0-9._/-], got %q", rm.Mount)
 			continue
 		}
 		if j, ok := seenMount[mpath]; ok {
-			errs.add(ptr+".mount", "与 mounts[%d].mount 重复", j)
+			errs.Add(ptr+".mount", "duplicate mount, already used by mounts[%d].mount", j)
 			continue
 		}
 		seenMount[mpath] = i
@@ -108,13 +101,13 @@ func ParseRoutes(path string, raw []byte) ([]Mount, error) {
 		// routes.json 没有 id：缓存分区名由 mount 派生，同一协议下必须唯一。
 		id := DeriveID(proto, mpath)
 		if j, ok := seenPartition[proto+"/"+id]; ok {
-			errs.add(ptr+".mount", "与 mounts[%d] 派生出相同的缓存分区 %q", j, proto+"/"+id)
+			errs.Add(ptr+".mount", "derives the same cache partition %q as mounts[%d]", proto+"/"+id, j)
 			continue
 		}
 		seenPartition[proto+"/"+id] = i
 
 		if len(rm.Upstreams) == 0 {
-			errs.add(ptr+".upstreams", "至少需要一个上游")
+			errs.Add(ptr+".upstreams", "at least one upstream is required")
 		}
 
 		var (
@@ -127,12 +120,12 @@ func ParseRoutes(path string, raw []byte) ([]Mount, error) {
 			name := strings.TrimSpace(ru.Name)
 			switch {
 			case name == "":
-				errs.add(uptr+".name", "不能为空")
+				errs.Add(uptr+".name", "must not be empty")
 			case !upstreamName.MatchString(name):
-				errs.add(uptr+".name", "需匹配 [a-z0-9][a-z0-9-]{0,15}，收到 %q", name)
+				errs.Add(uptr+".name", "must match [a-z0-9][a-z0-9-]{0,15}, got %q", name)
 			default:
 				if j, ok := names[name]; ok {
-					errs.add(uptr+".name", "与 upstreams[%d].name 重复", j)
+					errs.Add(uptr+".name", "duplicate name, already used by upstreams[%d].name", j)
 				} else {
 					names[name] = k
 				}
@@ -140,7 +133,7 @@ func ParseRoutes(path string, raw []byte) ([]Mount, error) {
 
 			base, uerr := parseBaseURL(ru.URL)
 			if uerr != nil {
-				errs.add(uptr+".url", "%s", uerr)
+				errs.Add(uptr+".url", "%s", uerr)
 				continue
 			}
 			bases = append(bases, base)
@@ -157,18 +150,18 @@ func ParseRoutes(path string, raw []byte) ([]Mount, error) {
 		}
 		if rm.IndexTTL != nil {
 			if rm.IndexTTL.Duration() <= 0 {
-				errs.add(ptr+".index_ttl", "必须大于 0，收到 %q", rm.IndexTTL.Duration())
+				errs.Add(ptr+".index_ttl", "must be greater than 0, got %q", rm.IndexTTL.Duration())
 			} else {
 				m.MetadataTTL = *rm.IndexTTL
 			}
 		}
 		if rm.QuotaBytes < 0 {
-			errs.add(ptr+".quota_bytes", "不能为负数")
+			errs.Add(ptr+".quota_bytes", "must not be negative (omit it or write 0 to follow the global quota)")
 		}
 		mounts = append(mounts, m)
 	}
 
-	if err := errs.err(); err != nil {
+	if err := errs.Err(); err != nil {
 		return nil, err
 	}
 	return mounts, nil
@@ -204,17 +197,17 @@ func validMountPath(p string) bool {
 func parseBaseURL(raw string) (*url.URL, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return nil, errors.New("不能为空")
+		return nil, errors.New("must not be empty")
 	}
 	u, err := url.Parse(s)
 	if err != nil {
-		return nil, fmt.Errorf("无法解析: %v", err)
+		return nil, fmt.Errorf("unparsable URL: %v", err)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return nil, fmt.Errorf("必须是 http(s) 地址，收到 %q", raw)
+		return nil, fmt.Errorf("must be an http(s) URL, got %q", raw)
 	}
 	if u.Host == "" {
-		return nil, fmt.Errorf("%q 缺少主机", raw)
+		return nil, fmt.Errorf("%q is missing a host", raw)
 	}
 	if !strings.HasSuffix(u.Path, "/") {
 		u.Path += "/"
@@ -222,39 +215,22 @@ func parseBaseURL(raw string) (*url.URL, error) {
 	return u, nil
 }
 
-// UnmarshalJSON 让 Duration 同时接受 "5m" 写法与秒数。
+// UnmarshalJSON 让 Duration 同时接受 "5m" 写法与秒数，语法与 PIPEVINE_* 时长一致。
 func (d *Duration) UnmarshalJSON(b []byte) error {
 	var s string
 	if err := json.Unmarshal(b, &s); err == nil {
-		v, err := time.ParseDuration(strings.TrimSpace(s))
+		v, err := parseDurationValue(s)
 		if err != nil {
-			return fmt.Errorf("无效时长 %q: %w", s, err)
+			return err
 		}
-		*d = Duration(v)
+		*d = v
 		return nil
 	}
 
 	var secs float64
 	if err := json.Unmarshal(b, &secs); err != nil {
-		return errors.New("时长需为字符串（如 5m）或秒数")
+		return errors.New("duration must be a string like \"5m\" or a number of seconds")
 	}
 	*d = Duration(time.Duration(secs * float64(time.Second)))
 	return nil
-}
-
-// routeErrors 收集全部校验错误，一次报完。
-type routeErrors struct {
-	file string
-	msgs []string
-}
-
-func (e *routeErrors) add(pointer, format string, args ...any) {
-	e.msgs = append(e.msgs, fmt.Sprintf("%s: %s: %s", e.file, pointer, fmt.Sprintf(format, args...)))
-}
-
-func (e *routeErrors) err() error {
-	if len(e.msgs) == 0 {
-		return nil
-	}
-	return errors.New(strings.Join(e.msgs, "\n"))
 }

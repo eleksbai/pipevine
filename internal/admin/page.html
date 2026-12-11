@@ -180,6 +180,7 @@ try {
     letter-spacing: -0.01em;
   }
   .page-meta { margin-top: 4px; color: var(--text-faint); font-size: 13.5px; word-break: break-all; }
+  .page-meta.warn { color: var(--warn); }
 
   .agent-inline {
     flex: 1 1 620px;
@@ -982,8 +983,17 @@ try {
     $('k-tasks').textContent = (t.client_tasks || 0) + ' / ' + (t.download_tasks || 0);
     $('k-tasks-sub').textContent = '下行 ' + fmtRate(t.client_rate) + ' · 回源 ' + fmtRate(t.download_rate);
 
-    $('meta').textContent = '监听 ' + d.listen + ' · 已运行 ' + fmtDuration(d.uptime_seconds) +
-      ' · 更新于 ' + fmtTime(d.now) + ' · 缓存根 ' + d.cache_dir;
+    // 路由状态并进页头：生效时间、被拒绝的原因与「当前生效配置」证据位置。
+    var r = d.routes || {};
+    var meta = $('meta');
+    meta.textContent = '监听 ' + d.listen + ' · 已运行 ' + fmtDuration(d.uptime_seconds) +
+      ' · 更新于 ' + fmtTime(d.now) + ' · 缓存根 ' + d.cache_dir +
+      (r.path ? ' · 路由 ' + r.path + ' 生效 ' + fmtTime(r.loaded_at) : '');
+    meta.classList.toggle('warn', !!r.last_error);
+    meta.title = r.last_error
+      ? '最近一次路由被拒绝，仍在用旧表：' + r.last_error +
+        '\n当前生效配置已吐出：' + (r.last_dump || '（无）') + '（共拒绝 ' + r.dumps + ' 次）'
+      : '路由文件 ' + (r.sha256 || '—') + '\n每 ' + (r.poll_interval || '—') + ' 检查一次内容，连续两次一致才生效';
 
     renderMounts(mounts);
     renderChips(mounts);
@@ -1223,7 +1233,8 @@ try {
         examples.forEach(function (item) { box.appendChild(exampleBlock(item)); });
         pop.appendChild(box);
         pop.appendChild(el('div', 'pop-note', '缓存目录 ' + m.dir +
-          '。修改 routes.json 后执行 POST /admin/routes/reload 或 kill -HUP <pid> 热重载。'));
+          '。挂载点映射写在 routes.json，改完自动校验并热重载；校验不过则保留旧表，' +
+          '并把当前生效的那份吐成 routes.inuse.json 供对照。也可 POST /admin/routes/reload 或 kill -HUP <pid> 立即触发。'));
       }, 'top-left');
     });
     tr.appendChild(actionCell(infoBtn));
