@@ -32,7 +32,7 @@ type Info struct {
 	StartedAt       time.Time
 }
 
-// Mount 是一个挂载点及其缓存区；Alias 用于扫描磁盘对象。
+// Mount 是一个挂载点及其缓存区；Alias 用于读取内存缓存清单。
 type Mount struct {
 	Path               string
 	Protocol           string
@@ -57,14 +57,14 @@ type Source interface {
 
 // Handler 服务监控页与只读接口。
 type Handler struct {
-	src     Source
-	catalog *catalogCache
-	usage   *usageCache
+	src    Source
+	counts *countsCache
+	usage  *usageCache
 }
 
 // New 创建后台处理器。
 func New(src Source) *Handler {
-	return &Handler{src: src, catalog: newCatalogCache(), usage: newUsageCache()}
+	return &Handler{src: src, counts: newCountsCache(), usage: newUsageCache()}
 }
 
 // usageTTL 是目录占用扫描结果的缓存时间。
@@ -235,24 +235,25 @@ type Totals struct {
 	DownloadRate  int64 `json:"download_rate"`
 	Hits          int64 `json:"hits"`
 	Misses        int64 `json:"misses"`
+	Fails         int64 `json:"fails"`
+	Aborts        int64 `json:"aborts"`
 	BytesServed   int64 `json:"bytes_served"`
 	UpstreamBytes int64 `json:"upstream_bytes"`
 }
 
 // MountView 是一个挂载点在监控页上的全部信息。
 type MountView struct {
-	Path               string     `json:"path"`
-	Protocol           string     `json:"protocol"`
-	ID                 string     `json:"id"`
-	Dir                string     `json:"dir"`
-	UsedBytes          int64      `json:"used_bytes"`
-	QuotaBytes         int64      `json:"quota_bytes"`
-	Upstreams          []string   `json:"upstreams"`
-	MetadataTTL        string     `json:"metadata_ttl"`
-	StaleOnError       bool       `json:"stale_on_error"`
-	FallbackOnNotFound bool       `json:"fallback_on_not_found"`
-	Objects            int64      `json:"objects"` // -1 表示尚未扫描
-	CatalogAt          *time.Time `json:"catalog_at,omitempty"`
+	Path               string   `json:"path"`
+	Protocol           string   `json:"protocol"`
+	ID                 string   `json:"id"`
+	Dir                string   `json:"dir"`
+	UsedBytes          int64    `json:"used_bytes"`
+	QuotaBytes         int64    `json:"quota_bytes"`
+	Upstreams          []string `json:"upstreams"`
+	MetadataTTL        string   `json:"metadata_ttl"`
+	StaleOnError       bool     `json:"stale_on_error"`
+	FallbackOnNotFound bool     `json:"fallback_on_not_found"`
+	Packages           int64    `json:"packages"` // 去重后的包名数
 	stats.MountView
 }
 
@@ -317,16 +318,11 @@ func (h *Handler) serveOverview(w http.ResponseWriter, r *http.Request) {
 			MetadataTTL:        m.MetadataTTL.String(),
 			StaleOnError:       m.StaleOnError,
 			FallbackOnNotFound: m.FallbackOnNotFound,
-			Objects:            -1,
 		}
 		if mv, ok := snap.Mounts[m.Path]; ok {
 			v.MountView = mv
 		}
-		if n, at, ok := h.catalog.count(m.Path); ok {
-			v.Objects = int64(n)
-			t := at
-			v.CatalogAt = &t
-		}
+		v.Packages = h.counts.get(m).packages
 
 		ov.Totals.UsedBytes += usages[i]
 		if m.QuotaBytes > 0 {
@@ -335,6 +331,8 @@ func (h *Handler) serveOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		ov.Totals.Hits += v.Hits
 		ov.Totals.Misses += v.Misses
+		ov.Totals.Fails += v.Fails
+		ov.Totals.Aborts += v.Aborts
 		ov.Totals.BytesServed += v.BytesServed
 		ov.Totals.UpstreamBytes += v.UpstreamBytes
 		ov.Totals.ClientRate += v.ClientRate
@@ -459,30 +457,19 @@ type CatalogObject struct {
 	FetchedAt  *time.Time `json:"fetched_at,omitempty"`
 	Upstream   string     `json:"upstream,omitempty"`
 	Mutable    bool       `json:"mutable"`
-	MetaError  string     `json:"meta_error,omitempty"`
-}
-
-// CatalogPackage 是按包聚合后的汇总。
-type CatalogPackage struct {
-	Name       string    `json:"name"`
-	Versions   int       `json:"versions"`
-	Objects    int       `json:"objects"`
-	Size       int64     `json:"size"`
-	Hits       int64     `json:"hits"`
-	LastAccess time.Time `json:"last_access"`
 }
 
 // CatalogMount 是一个挂载点的缓存清单。
 type CatalogMount struct {
-	Path        string           `json:"path"`
-	Protocol    string           `json:"protocol"`
-	Dir         string           `json:"dir"`
-	UsedBytes   int64            `json:"used_bytes"`
-	QuotaBytes  int64            `json:"quota_bytes"`
-	ObjectCount int              `json:"object_count"`
-	TotalBytes  int64            `json:"total_bytes"`
-	Packages    []CatalogPackage `json:"packages"`
-	Objects     []CatalogObject  `json:"objects"`
+	Path         string          `json:"path"`
+	Protocol     string          `json:"protocol"`
+	Dir          string          `json:"dir"`
+	UsedBytes    int64           `json:"used_bytes"`
+	QuotaBytes   int64           `json:"quota_bytes"`
+	ObjectCount  int64           `json:"object_count"`
+	PackageCount int64           `json:"package_count"`
+	TotalBytes   int64           `json:"total_bytes"`
+	Objects      []CatalogObject `json:"objects"`
 }
 
 // CatalogResponse 是 /admin/api/catalog 的响应。
@@ -522,45 +509,26 @@ func (h *Handler) serveCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for i, m := range mounts {
-		cm, err := h.catalogMount(m, usages[i])
-		if err != nil {
-			h.src.Log().Warn("扫描缓存目录失败", "mount", m.Path, "err", err)
-			httpx.Error(w, http.StatusInternalServerError, "扫描缓存目录失败 %s: %v", m.Path, err)
-			return
-		}
-		resp.Mounts = append(resp.Mounts, cm)
+		resp.Mounts = append(resp.Mounts, h.catalogMount(m, usages[i]))
 	}
 	writeJSON(w, r, resp)
 }
 
-func (h *Handler) catalogMount(m Mount, used int64) (CatalogMount, error) {
-	if m.Alias == nil {
-		return CatalogMount{}, nil
-	}
-	entry, ok := h.catalog.get(m.Path)
-	if !ok {
-		objects, err := scanMount(m)
-		if err != nil {
-			return CatalogMount{}, err
-		}
-		entry = catalogEntry{at: time.Now(), objects: objects}
-		for _, o := range objects {
-			entry.total += o.Size
-		}
-		h.catalog.put(m.Path, entry)
-	}
-
+// catalogMount 给出单个挂载点的清单：对象按最近访问降序，最多 catalogLimit 条，
+// 三个计数（object_count / package_count / total_bytes）始终是全量口径。
+func (h *Handler) catalogMount(m Mount, used int64) CatalogMount {
+	objects, counts := mountCatalog(m)
 	return CatalogMount{
-		Path:        m.Path,
-		Protocol:    m.Protocol,
-		Dir:         m.Dir,
-		UsedBytes:   used,
-		QuotaBytes:  m.QuotaBytes,
-		ObjectCount: len(entry.objects),
-		TotalBytes:  entry.total,
-		Packages:    summarizePackages(entry.objects),
-		Objects:     entry.objects,
-	}, nil
+		Path:         m.Path,
+		Protocol:     m.Protocol,
+		Dir:          m.Dir,
+		UsedBytes:    used,
+		QuotaBytes:   m.QuotaBytes,
+		ObjectCount:  counts.objects,
+		PackageCount: counts.packages,
+		TotalBytes:   counts.bytes,
+		Objects:      objects[:min(len(objects), catalogLimit)],
+	}
 }
 
 func (h *Handler) serveReload(w http.ResponseWriter, r *http.Request) {

@@ -122,7 +122,6 @@ func (s *Server) applyMounts(mounts []config.Mount) error {
 		}
 		alias.SetQuota(quota) // 热重载后按新配额淘汰
 		alias.StartTrimmer(5*time.Minute, s.ctx.Done())
-		alias.StartHitFlusher(10*time.Second, s.ctx.Done())
 
 		pool := upstream.New(m.Bases, upstream.Options{
 			HeaderTimeout:      s.cfg.UpstreamHeaderTimeout.Duration(),
@@ -154,10 +153,9 @@ func (s *Server) applyMounts(mounts []config.Mount) error {
 	return nil
 }
 
-// Close 取消后台下载与淘汰协程，并把尚未落盘的命中计数刷进 .pvmeta。
+// Close 取消后台下载与淘汰协程。
 func (s *Server) Close() {
 	s.cancel()
-	s.store.FlushHits()
 }
 
 // ServeHTTP 按挂载前缀分发。根路径直接给监控后台；挂载点内请求的访问日志由各协议处理器输出。

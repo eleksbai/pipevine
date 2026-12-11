@@ -86,7 +86,7 @@ go test -race ./internal/fetch ./internal/upstream                  # 动了这�
 |---|---|
 | 配置字段与校验 | `internal/config` |
 | 路由匹配、监控页分发、热重载 | `internal/server` |
-| 缓存落盘、元数据、配额淘汰 | `internal/cache` |
+| 缓存落盘、元数据、内存清单、配额淘汰 | `internal/cache` |
 | 主备选择、冷却窗口、单飞下载 | `internal/upstream`、`internal/fetch` |
 | pip / apt 协议语义 | `internal/pip`、`internal/apt` |
 | 日志、统计、监控页 | `internal/httpx`、`internal/logging`、`internal/stats`、`internal/admin` |

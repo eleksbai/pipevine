@@ -17,19 +17,21 @@ import (
 
 // Access 记录一次访问，按 docs/logging.md 的字段化格式输出。
 //
-// 行格式：<来源> <对端> <事件> <包@版本> <路径> [<缓存状态>] [<状态码> <字节数> <耗时>]
+// 行格式：<来源> <对端> <事件> <包@版本> <路径> [<状态词>] [<状态码> <字节数> <耗时>]
 //
 //	client 127.0.0.1 REQ six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl miss
-//	client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl miss 200 11.0KB 88ms
+//	client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl miss_fetched 200 11.0KB 88ms
 //	browser 127.0.0.1 REQ - /pip/pypi
 //	upstream pypi.org REQ six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl
 //	upstream pypi.org END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl 200 11.0KB 21ms/24ms
+//
+// REQ 行的状态词是判定（这次准备怎么给），END 行是终态（最后真给成了什么）。
 //
 // 来源按请求路径首段判定：pip、apt 等协议前缀记 client（包管理器），
 // 其余（补斜杠重定向、未知挂载点 404）记 browser；监控页与管理接口不记日志。
 // browser 没有缓存判定与回源，进来打一行就够了，End 不再补 END。
 //
-// 行数由场景决定（见 logging.md）：miss / stale 一律两行（REQ 立即打），
+// 行数由场景决定（见 logging.md）：回源一律两行（REQ 立即打），
 // hit 只有超过慢阈值才多一行 REQ，HEAD 透传只有一行 END；
 // 回源才会有 upstream 行，天然成对。
 //
@@ -37,7 +39,13 @@ import (
 // 便于按路径配对，也避免哈希分片目录把一行日志撑到几百字节。
 //
 // 调用方在入口 Begin 并 defer End；命中本地调 Hit，准备回源调 Upstream，
+// 过期副本做条件回源调 Revalidate，复用他人的单飞下载调 Waiting，退回旧副本调 Stale，
 // 拿到上游响应头后调 SetSource + UpstreamResponse，回源失败调 Fail。
+//
+// 两个轴分开：state 记录「缓存判定」（hit / miss / stale / bypass，与 X-Pipevine-Cache 头同源），
+// 进行中任务记录「过程态」（running / refetching / revalidating / waiting / bypassing /
+// stale_serving），请求结束时再由 terminalState 定格成「终态」写进日志 END 行、最近访问与
+// 最近完成列表。判定与过程态都可以被后续调用改写，终态不可。
 type Access struct {
 	log *slog.Logger
 	rec *Recorder
@@ -45,7 +53,8 @@ type Access struct {
 	ip    string
 	uri   string
 	start time.Time
-	slow  int64 // 慢阈值（字节）：超过才为 hit 多打一行 REQ
+	ctx   context.Context // 客户端是否已走：与 rec.Broken() 一起判定 client_abort
+	slow  int64           // 慢阈值（字节）：超过才为 hit 多打一行 REQ
 
 	// 监控页使用的字段：tracker 为 nil（浏览器请求）时不登记任务。
 	tracker *stats.Tracker
@@ -57,17 +66,18 @@ type Access struct {
 
 	src   string // 来源：client（协议前缀）或 browser（其余）
 	label string // 对象标识，如 six@1.16.0 / six@*
-	state string // hit / miss / stale / bypass
+	state string // 缓存判定：hit / miss / stale / bypass
 	head  bool   // HEAD 无正文，命中一律不打 REQ
 	size  int64  // 对象字节数（命中取元数据，回源取实际下载量）
 
-	reqSent bool // 已打过 client REQ
-	upSent  bool // 已打过 upstream REQ
-	upStart time.Time
-	upHdrAt time.Time
-	upCode  int
-	upBytes int64
-	upFail  string
+	reqSent  bool // 已打过 client REQ
+	upSent   bool // 已打过 upstream REQ
+	upJoined bool // 本次回源是复用他人的单飞下载，不重复计 upstream_bytes
+	upStart  time.Time
+	upHdrAt  time.Time
+	upCode   int
+	upBytes  int64
+	upFail   string
 
 	hint   string // 预计的源站（域名）
 	source string // 实际命中的源站（域名）
@@ -94,6 +104,7 @@ func Begin(log *slog.Logger, w http.ResponseWriter, r *http.Request, slowBytes i
 		uri:     shortURI(r.URL.RequestURI()),
 		reqURI:  r.URL.RequestURI(),
 		start:   time.Now(),
+		ctx:     r.Context(),
 		slow:    slowBytes,
 		head:    r.Method == http.MethodHead,
 		src:     src,
@@ -156,19 +167,24 @@ func (a *Access) Total(n int64) {
 	}
 }
 
+// setProc 更新进行中任务的过程态；浏览器请求不登记任务，直接忽略。
+func (a *Access) setProc(state string) {
+	if a.task != 0 {
+		a.tracker.SetState(a.task, state)
+	}
+}
+
 // Hit 命中本地缓存，不访问源站。size 是已知对象体积，超过慢阈值才多打一行 REQ。
+// 命中数不在这里加：终态在 End 定格，进行中的请求不该提前撑大计数。
 func (a *Access) Hit(source string, size int64) {
 	a.SetSource(source)
 	a.state = "hit"
 	if size > 0 {
 		a.size = size
 	}
-	if a.task != 0 {
-		a.tracker.SetState(a.task, "hit")
-		a.tracker.Hit(a.mount)
-		if size > 0 {
-			a.tracker.SetTotal(a.task, size)
-		}
+	a.setProc("running")
+	if a.task != 0 && size > 0 {
+		a.tracker.SetTotal(a.task, size)
 	}
 	if a.reqSent || a.head || size <= 0 || size <= a.slow {
 		return
@@ -182,15 +198,19 @@ func (a *Access) Hit(source string, size int64) {
 func (a *Access) Bypass() {
 	if a.state == "" {
 		a.state = "bypass"
-		if a.task != 0 {
-			a.tracker.SetState(a.task, "bypass")
-		}
+		a.setProc("bypassing")
 	}
 }
 
-// Upstream 标记本次将访问源站：miss 先打 client REQ，再打 upstream REQ。
+// Upstream 标记本次将访问源站拉取未缓存对象：miss 先打 client REQ，再打 upstream REQ。
 // hint 是预计的源站地址，可传挂载点的主上游。
-func (a *Access) Upstream(hint string) {
+func (a *Access) Upstream(hint string) { a.upstream(hint, "refetching") }
+
+// Revalidate 标记本次带条件回源校验本地过期副本：进行中显示「校验中」而不是「回源中」。
+// 上游答 304 时终态是 hit_revalidated，答 200 时是 miss_fetched。
+func (a *Access) Revalidate(hint string) { a.upstream(hint, "revalidating") }
+
+func (a *Access) upstream(hint, proc string) {
 	if a.upSent {
 		return
 	}
@@ -201,9 +221,7 @@ func (a *Access) Upstream(hint string) {
 	}
 	if a.state == "" {
 		a.state = "miss"
-		if a.task != 0 {
-			a.tracker.SetState(a.task, "miss")
-		}
+		a.setProc(proc)
 	}
 	if !a.reqSent && a.state == "miss" {
 		a.reqSent = true
@@ -211,6 +229,17 @@ func (a *Access) Upstream(hint string) {
 	}
 	a.log.Info(fmt.Sprintf("upstream %s REQ %s %s", a.peer(), a.labelOrDash(), a.uri))
 }
+
+// Waiting 标记本次回源复用了他人正在进行的单飞下载：进行中显示「等待回源」，
+// 且不再把这份对象的字节计入挂载点的回源总量（真实下载只发生一次）。
+func (a *Access) Waiting() {
+	a.upJoined = true
+	a.setProc("waiting")
+}
+
+// Stale 标记本次上游失败、退回本地过期副本：判定仍是 miss（问过上游），
+// 但正在发的是旧数据，进行中显示「兜底发送中」，终态是 served_stale。
+func (a *Access) Stale() { a.setProc("stale_serving") }
 
 // UpstreamResponse 记录上游响应头到达；行在 End 时连同正文耗时一起打。
 func (a *Access) UpstreamResponse(code int) {
@@ -222,11 +251,12 @@ func (a *Access) UpstreamResponse(code int) {
 }
 
 // UpstreamBytes 记录从上游读入的正文字节数；不设置时按 0 计。
+// 复用他人单飞下载的等待者只填 size（日志与最近访问要用），不计入挂载点回源总量。
 func (a *Access) UpstreamBytes(n int64) {
 	if n > 0 {
 		a.upBytes = n
 		a.size = n
-		if a.task != 0 {
+		if a.task != 0 && !a.upJoined {
 			a.tracker.UpstreamBytes(a.mount, n)
 		}
 	}
@@ -247,7 +277,7 @@ func (a *Access) SetSource(raw string) {
 	}
 }
 
-// End 收尾：先补 upstream END（若已回源），再打 client END。
+// End 收尾：先补 upstream END（若已回源），再用终态词打 client END。
 func (a *Access) End() {
 	if a.ended {
 		return
@@ -263,35 +293,75 @@ func (a *Access) End() {
 		a.log.Info(a.upstreamEndLine(now))
 	}
 
-	state := a.rec.Header().Get("X-Pipevine-Cache")
-	if state == "" {
-		state = a.state
+	judge := a.rec.Header().Get("X-Pipevine-Cache")
+	if judge == "" {
+		judge = a.state
 	}
-	if state == "" {
-		state = "-"
-	}
+	term := terminalState(judge, a.rec.Status(), a.upCode, a.upFail, a.rec.Broken(), a.canceled())
 
 	a.log.Info(fmt.Sprintf("%s %s END %s %s %s %d %s %s",
-		a.src, a.ip, a.labelOrDash(), a.uri, state,
+		a.src, a.ip, a.labelOrDash(), a.uri, term,
 		a.rec.Status(), fmtSize(a.rec.Bytes()), fmtDur(now.Sub(a.start))))
 
-	a.recordAccess(now, state)
-	a.finishStats(state)
+	a.recordAccess(now, term)
+	a.finishStats(term)
 }
 
-// recordAccess 把成功命中或回源的对象访问登记进进程内最近访问表。
-// 只记协议请求（mount 非空）、带缓存键、状态为 hit / miss / stale 且响应成功的请求；
-// HEAD / Range 透传（bypass）与上游 4xx/5xx 不视为缓存对象访问。
-func (a *Access) recordAccess(now time.Time, state string) {
+// canceled 报告客户端是否已走。End 在 handler 的 defer 里跑，早于 net/http 取消
+// 请求 ctx，所以它只是补充信号，主判据是 Recorder 看到的写失败。
+func (a *Access) canceled() bool { return a.ctx != nil && a.ctx.Err() != nil }
+
+// terminalState 把「缓存判定 + 结果」定格成一个终态词。顺序不能反：
+// 客户端拿到错误码时先按码归类失败，其次才算断开，最后才落到判定本身。
+func terminalState(judge string, status, upCode int, upFailed string, broken, canceled bool) string {
+	switch {
+	case status >= http.StatusBadRequest:
+		switch {
+		case status == http.StatusNotFound || status == http.StatusGone:
+			return "not_found" // 上游没有，或本地产物（文件名未登记、apt 挂载点根）
+		case status == http.StatusInternalServerError && upCode != status:
+			return "local_error" // 我们自己的读盘失败；上游 500 原样透出时不算
+		case status >= http.StatusInternalServerError, upCode == status:
+			return "upstream_error"
+		default:
+			return "bad_request"
+		}
+	case broken || canceled:
+		return "client_abort"
+	}
+
+	switch judge {
+	case "hit":
+		if upCode == http.StatusNotModified {
+			return "hit_revalidated" // 问过上游，上游说没变
+		}
+		return "hit"
+	case "stale":
+		return "served_stale"
+	case "bypass":
+		return "bypass"
+	case "miss":
+		// 响应头已按 200 发出、正文却没传完时，只有 upFail 能看出这次回源是坏的。
+		if upFailed != "" {
+			return "upstream_error"
+		}
+		return "miss_fetched"
+	}
+	return "-"
+}
+
+// recordAccess 把本次缓存对象访问登记进进程内最近访问表，成功与失败都记——
+// 失败的请求同样说明「有人在要这个对象」，只记成功会让后台变成自我表扬。
+// 只记协议请求（mount 非空）且带缓存键的：HEAD / Range 透传（bypass）、客户端断开
+// 与非法请求都不算对象访问。
+func (a *Access) recordAccess(now time.Time, term string) {
 	if a.tracker == nil || a.mount == "" || a.key == "" {
 		return
 	}
-	switch state {
-	case "hit", "miss", "stale":
+	switch term {
+	case "hit", "hit_revalidated", "miss_fetched", "served_stale",
+		"upstream_error", "not_found", "local_error":
 	default:
-		return
-	}
-	if a.rec.Status() >= http.StatusBadRequest {
 		return
 	}
 	upstream := a.source
@@ -307,25 +377,31 @@ func (a *Access) recordAccess(now time.Time, state string) {
 		Mount:    a.mount,
 		Key:      a.key,
 		Label:    a.label,
-		State:    state,
+		State:    term,
 		Client:   a.ip,
 		Upstream: upstream,
 		Size:     size,
 	})
 }
 
-// finishStats 把本次请求的最终状态写进进程内统计，并移除活跃任务。
-func (a *Access) finishStats(state string) {
+// finishStats 把本次请求的终态写进进程内统计，并移除活跃任务。
+func (a *Access) finishStats(term string) {
 	if a.task == 0 {
 		return
 	}
-	a.tracker.SetState(a.task, state)
-	a.tracker.BytesServed(a.mount, a.rec.Bytes())
-	if state == "miss" || state == "stale" {
-		// stale 也尝试过回源，归到未命中，避免「命中和未命中加起来对不上请求数」。
+	switch term {
+	case "hit", "hit_revalidated":
+		a.tracker.Hit(a.mount)
+	case "miss_fetched", "served_stale":
+		// served_stale 也问过上游且没拿到新数据，归到未命中，避免命中率虚高。
 		a.tracker.Miss(a.mount)
+	case "upstream_error", "not_found", "local_error":
+		a.tracker.Fails(a.mount)
+	case "client_abort":
+		a.tracker.Aborts(a.mount)
 	}
-	a.tracker.EndWithState(a.task, state)
+	a.tracker.BytesServed(a.mount, a.rec.Bytes())
+	a.tracker.EndWithState(a.task, term)
 	a.task = 0
 }
 

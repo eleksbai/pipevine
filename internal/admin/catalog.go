@@ -5,95 +5,107 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/eleksbai/pipevine/internal/cache"
 	"github.com/eleksbai/pipevine/internal/config"
 	"github.com/eleksbai/pipevine/internal/pip"
 )
 
-// catalogTTL 是目录扫描结果的缓存时间。
-// 监控页每 15 秒刷新一次清单，避免每次轮询都完整 walk 一遍缓存盘。
-const catalogTTL = 15 * time.Second
+// catalogLimit 是 /admin/api/catalog 一次返回的对象条数上限。
+// 清单在内存里不限量，object_count / package_count / total_bytes 始终取全量。
+const catalogLimit = 1000
 
-type catalogEntry struct {
-	at      time.Time
-	objects []CatalogObject
-	total   int64
+// mountCounts 是一个挂载点缓存清单的全量计数。
+type mountCounts struct {
+	rev      int64
+	objects  int64
+	packages int64
+	bytes    int64
 }
 
-type catalogCache struct {
+// countsCache 按清单的结构版本号缓存派生计数。
+// 概览每 1 秒轮询一次，但命中数与最近访问的变化不影响这些数字，
+// 只有对象增删（StructRev 变化）才需要重新遍历清单。
+type countsCache struct {
 	mu      sync.Mutex
-	entries map[string]catalogEntry
+	entries map[string]mountCounts
 }
 
-func newCatalogCache() *catalogCache {
-	return &catalogCache{entries: map[string]catalogEntry{}}
+func newCountsCache() *countsCache {
+	return &countsCache{entries: map[string]mountCounts{}}
 }
 
-func (c *catalogCache) get(mount string) (catalogEntry, bool) {
+func (c *countsCache) get(m Mount) mountCounts {
+	if m.Alias == nil {
+		return mountCounts{}
+	}
+	rev := m.Alias.StructRev()
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e, ok := c.entries[mount]
-	if !ok || time.Since(e.at) > catalogTTL {
-		return catalogEntry{}, false
+	if e, ok := c.entries[m.Path]; ok && e.rev == rev {
+		return e
 	}
-	return e, true
+	_, counts := mountCatalog(m)
+	counts.rev = rev
+	c.entries[m.Path] = counts
+	return counts
 }
 
-func (c *catalogCache) put(mount string, e catalogEntry) {
-	c.mu.Lock()
-	c.entries[mount] = e
-	c.mu.Unlock()
-}
-
-// count 返回上一次扫描结果的对象数与时间；过期也返回，用于概览页展示「上次扫描」。
-func (c *catalogCache) count(mount string) (int, time.Time, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	e, ok := c.entries[mount]
-	if !ok {
-		return 0, time.Time{}, false
+// mountCatalog 把内存清单翻译成展示条目，按最近访问降序返回全量。
+// 调用方决定展示多少条；counts 是不受截断影响的全量口径。
+func mountCatalog(m Mount) ([]CatalogObject, mountCounts) {
+	if m.Alias == nil {
+		return nil, mountCounts{}
 	}
-	return len(e.objects), e.at, true
-}
-
-// scanMount 读取挂载点下的全部对象，并按对象大小降序排列。
-func scanMount(m Mount) ([]CatalogObject, error) {
-	raw, err := m.Alias.Objects()
-	if err != nil {
-		return nil, err
+	idx := m.Alias.Index()
+	objects := make([]CatalogObject, 0, len(idx))
+	counts := mountCounts{objects: int64(len(idx))}
+	packages := map[string]struct{}{}
+	for _, o := range idx {
+		v := describe(m, o)
+		counts.bytes += v.Size
+		if v.Package != "" && listedPackage(m.Protocol, v.Kind) {
+			packages[v.Package] = struct{}{}
+		}
+		objects = append(objects, v)
 	}
-	objects := make([]CatalogObject, 0, len(raw))
-	for _, o := range raw {
-		objects = append(objects, describe(m, o))
-	}
+	counts.packages = int64(len(packages))
 	sort.Slice(objects, func(i, j int) bool {
-		if objects[i].Size != objects[j].Size {
-			return objects[i].Size > objects[j].Size
+		if !objects[i].LastAccess.Equal(objects[j].LastAccess) {
+			return objects[i].LastAccess.After(objects[j].LastAccess)
 		}
 		return objects[i].Key < objects[j].Key
 	})
-	return objects, nil
+	return objects, counts
 }
 
-// describe 把缓存对象翻译成监控页需要的包名、版本、类型与命中数。
-func describe(m Mount, o cache.Object) CatalogObject {
+// listedPackage 判断某个对象是否计入「包数」，口径与页面包列表要展示的对象一致：
+// pip 取下载文件，apt 取 .deb。索引页、仓库元数据与登记表都不算包。
+func listedPackage(protocol, kind string) bool {
+	switch protocol {
+	case config.ProtocolPip:
+		return kind == "file"
+	case config.ProtocolApt:
+		return kind == "package"
+	}
+	return false
+}
+
+// describe 把清单条目翻译成监控页需要的包名、版本与类型。
+func describe(m Mount, o cache.IndexObject) CatalogObject {
 	v := CatalogObject{
 		Key:        o.Key,
 		Size:       o.Size,
-		LastAccess: o.ModTime,
+		Hits:       o.Hits,
+		LastAccess: o.LastAccess,
+		Upstream:   o.Upstream,
+		Mutable:    o.Mutable,
 	}
-	if o.Meta != nil {
-		v.Hits = o.Meta.Hits
-		v.Upstream = o.Meta.Upstream
-		v.Mutable = o.Meta.Mutable
-		if !o.Meta.FetchedAt.IsZero() {
-			t := o.Meta.FetchedAt
-			v.FetchedAt = &t
-		}
+	if !o.FetchedAt.IsZero() {
+		t := o.FetchedAt
+		v.FetchedAt = &t
 	}
-	v.MetaError = o.MetaErr
 	v.Kind, v.Label, v.Package, v.Version = describeKey(m.Protocol, o.Key)
 	return v
 }
@@ -170,45 +182,4 @@ func debName(key string) (name, version string) {
 		return parts[0], ""
 	}
 	return "", ""
-}
-
-// summarizePackages 按包名汇总对象：版本数、对象数、大小、命中次数。
-// 空包名（apt 仓库元数据、pip 的 _maps 等）归到「(未归类)」。
-func summarizePackages(objects []CatalogObject) []CatalogPackage {
-	byName := map[string]*CatalogPackage{}
-	versions := map[string]map[string]struct{}{}
-	for _, o := range objects {
-		name := o.Package
-		if name == "" {
-			name = "(未归类)"
-		}
-		p, ok := byName[name]
-		if !ok {
-			p = &CatalogPackage{Name: name}
-			byName[name] = p
-			versions[name] = map[string]struct{}{}
-		}
-		p.Objects++
-		p.Size += o.Size
-		p.Hits += o.Hits
-		if o.LastAccess.After(p.LastAccess) {
-			p.LastAccess = o.LastAccess
-		}
-		if o.Version != "" && o.Version != "*" {
-			versions[name][o.Version] = struct{}{}
-		}
-	}
-
-	out := make([]CatalogPackage, 0, len(byName))
-	for name, p := range byName {
-		p.Versions = len(versions[name])
-		out = append(out, *p)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Size != out[j].Size {
-			return out[i].Size > out[j].Size
-		}
-		return out[i].Name < out[j].Name
-	})
-	return out
 }

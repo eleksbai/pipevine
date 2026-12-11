@@ -105,7 +105,7 @@ func (h *Handler) revalidate(w http.ResponseWriter, r *http.Request, rel string,
 		hdr.Set("If-Modified-Since", meta.LastModified)
 	}
 
-	a.Upstream(h.upstreamHint())
+	a.Revalidate(h.upstreamHint())
 	d, err := h.dl.Fetch(r.Context(), h.alias, fetch.Request{
 		Key:     rel,
 		Mutable: true,
@@ -114,6 +114,7 @@ func (h *Handler) revalidate(w http.ResponseWriter, r *http.Request, rel string,
 		Agent:   a.Agent(),
 		URI:     a.RequestURI(),
 		Label:   rel,
+		OnJoin:  a.Waiting,
 		Source: func(ctx context.Context) (*http.Response, string, error) {
 			res, ferr := h.pool.Do(ctx, http.MethodGet, hdr, rel, func(base *url.URL) (string, error) {
 				return upstream.Join(base, rel), nil
@@ -157,6 +158,7 @@ func (h *Handler) revalidate(w http.ResponseWriter, r *http.Request, rel string,
 			a.Fail(err)
 		}
 		a.SetSource(meta.Upstream)
+		a.Stale()
 		w.Header().Set("X-Pipevine-Cache", "stale")
 		h.serveCached(w, r, rel, f, meta)
 		return
@@ -170,7 +172,7 @@ func (h *Handler) revalidate(w http.ResponseWriter, r *http.Request, rel string,
 	if length := d.ContentLength(); length >= 0 {
 		a.Total(length)
 	}
-	h.sendDownload(w, d)
+	h.sendDownload(w, d, a)
 	a.UpstreamBytes(d.Meta().Size)
 }
 
@@ -190,6 +192,7 @@ func (h *Handler) miss(w http.ResponseWriter, r *http.Request, rel string, mutab
 		Agent:   a.Agent(),
 		URI:     a.RequestURI(),
 		Label:   rel,
+		OnJoin:  a.Waiting,
 		Source: func(ctx context.Context) (*http.Response, string, error) {
 			res, ferr := h.pool.Do(ctx, http.MethodGet, nil, rel, func(base *url.URL) (string, error) {
 				return upstream.Join(base, rel), nil
@@ -219,7 +222,7 @@ func (h *Handler) miss(w http.ResponseWriter, r *http.Request, rel string, mutab
 	if length := d.ContentLength(); length >= 0 {
 		a.Total(length)
 	}
-	h.sendDownload(w, d)
+	h.sendDownload(w, d, a)
 	a.UpstreamBytes(d.Meta().Size)
 }
 
@@ -232,7 +235,7 @@ func (h *Handler) upstreamHint() string {
 }
 
 // sendDownload 把下载通道的数据边到达边写给客户端。
-func (h *Handler) sendDownload(w http.ResponseWriter, d *fetch.Download) {
+func (h *Handler) sendDownload(w http.ResponseWriter, d *fetch.Download, a *httpx.Access) {
 	ctype := d.ContentType()
 	if ctype == "" {
 		ctype = contentTypeByPath(d.Key())
@@ -245,6 +248,7 @@ func (h *Handler) sendDownload(w http.ResponseWriter, d *fetch.Download) {
 	}
 	if err := d.CopyTo(w, func() { httpx.Flush(w) }); err != nil {
 		h.log.Warn("apt stream interrupted", "mount", h.mount.ID, "err", err)
+		a.Fail(err)
 	}
 }
 

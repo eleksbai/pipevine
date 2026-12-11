@@ -1,7 +1,8 @@
 // Package stats 维护进程内的实时任务与命中计数，供只读监控后台读取。
 //
 // 这里只保存「当前正在发生」的事情：客户端请求、上游下载；任务结束即从表里删除。
-// 每个对象的累计命中次数不在这里，而是落在缓存对象的 .pvmeta 里（见 internal/cache）。
+// 每个对象的累计命中次数在缓存清单里（见 internal/cache 的 Alias.Index），
+// 这里的 hits / misses / fails / aborts 是本次运行的请求数计数。
 // 速率由监控页轮询时顺带计算：两次采样之间的字节增量 / 时间差，因此没人看页面时
 // 不产生任何后台开销。
 package stats
@@ -29,7 +30,7 @@ type TaskView struct {
 	Label          string     `json:"label"`
 	Key            string     `json:"key"`
 	Upstream       string     `json:"upstream"`
-	State          string     `json:"state"`
+	State          string     `json:"state"` // 进行中是过程态，已完成是终态；见 internal/httpx/access.go
 	StartedAt      time.Time  `json:"started_at"`
 	FinishedAt     *time.Time `json:"finished_at,omitempty"`
 	ElapsedSeconds float64    `json:"elapsed_seconds"`
@@ -43,6 +44,8 @@ type TaskView struct {
 type MountView struct {
 	Hits          int64 `json:"hits"`
 	Misses        int64 `json:"misses"`
+	Fails         int64 `json:"fails"`  // 回源失败 / 上游不存在 / 本地读盘失败
+	Aborts        int64 `json:"aborts"` // 客户端中途断开
 	BytesServed   int64 `json:"bytes_served"`
 	UpstreamBytes int64 `json:"upstream_bytes"`
 	ClientTasks   int   `json:"client_tasks"`
@@ -61,14 +64,14 @@ type Snapshot struct {
 	Mounts    map[string]MountView `json:"mounts"`
 }
 
-// AccessRecord 是一次缓存对象访问（命中或回源），由 httpx.Access 在请求结束时登记。
+// AccessRecord 是一次缓存对象访问（命中、回源，或回源失败），由 httpx.Access 在请求结束时登记。
 // 它是监控首页「最近访问」的唯一数据来源：只在进程内保留，重启清空。
 type AccessRecord struct {
 	Time     time.Time `json:"time"`
 	Mount    string    `json:"mount"`
 	Key      string    `json:"key"`
 	Label    string    `json:"label"`
-	State    string    `json:"state"`
+	State    string    `json:"state"` // 终态词
 	Client   string    `json:"client"`
 	Upstream string    `json:"upstream"`
 	Size     int64     `json:"size"`
@@ -100,6 +103,8 @@ type task struct {
 type mountCounters struct {
 	hits          int64
 	misses        int64
+	fails         int64
+	aborts        int64
 	bytesServed   int64
 	upstreamBytes int64
 }
@@ -122,7 +127,7 @@ type Tracker struct {
 }
 
 // maxFinished 是监控页保留的已完成任务数量。
-const maxFinished = 20
+const maxFinished = 100
 
 // New 创建空的统计表；服务启动时调用一次。
 func New() *Tracker {
@@ -225,7 +230,8 @@ func (t *Tracker) SetUpstream(id int64, upstream string) {
 	}
 }
 
-// SetState 更新任务状态：running / hit / miss / stale / bypass。
+// SetState 更新进行中任务的过程态：running / refetching / revalidating / waiting /
+// bypassing / stale_serving。终态由 EndWithState 在请求结束时定格。
 func (t *Tracker) SetState(id int64, state string) {
 	if t == nil || id == 0 || state == "" {
 		return
@@ -237,10 +243,7 @@ func (t *Tracker) SetState(id int64, state string) {
 	}
 }
 
-// End 结束一个任务：它不再属于「进行中」，但会进入最近完成列表。
-func (t *Tracker) End(id int64) { t.finish(id, "") }
-
-// EndWithState 结束任务并指定最终状态（如下载的 done / failed）。
+// EndWithState 结束任务并定格终态（客户端请求是终态词，上游下载是 done / failed）。
 func (t *Tracker) EndWithState(id int64, state string) { t.finish(id, state) }
 
 func (t *Tracker) finish(id int64, state string) {
@@ -260,9 +263,6 @@ func (t *Tracker) finish(id int64, state string) {
 	if state != "" {
 		tk.state = state
 	}
-	if tk.state == "" || tk.state == "running" || tk.state == "-" {
-		tk.state = "done"
-	}
 
 	now := time.Now()
 	v := t.viewLocked(tk, now)
@@ -279,7 +279,7 @@ func (t *Tracker) finish(id int64, state string) {
 	}
 }
 
-// Hit 记一次本地命中。
+// Hit 记一次本地命中（终态 hit / hit_revalidated）。
 func (t *Tracker) Hit(mount string) {
 	if t == nil {
 		return
@@ -289,7 +289,7 @@ func (t *Tracker) Hit(mount string) {
 	t.countersLocked(mount).hits++
 }
 
-// Miss 记一次未命中（上游被访问，最终以 miss 结束）。
+// Miss 记一次问过上游才把内容给出去（终态 miss_fetched / served_stale）。
 func (t *Tracker) Miss(mount string) {
 	if t == nil {
 		return
@@ -297,6 +297,26 @@ func (t *Tracker) Miss(mount string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.countersLocked(mount).misses++
+}
+
+// Fails 记一次服务侧失败（终态 upstream_error / not_found / local_error）。
+func (t *Tracker) Fails(mount string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.countersLocked(mount).fails++
+}
+
+// Aborts 记一次客户端中途断开。
+func (t *Tracker) Aborts(mount string) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.countersLocked(mount).aborts++
 }
 
 // BytesServed 累加写给客户端的正文字节数。
@@ -401,6 +421,8 @@ func (t *Tracker) Snapshot() Snapshot {
 		snap.Mounts[mount] = MountView{
 			Hits:          c.hits,
 			Misses:        c.misses,
+			Fails:         c.fails,
+			Aborts:        c.aborts,
 			BytesServed:   c.bytesServed,
 			UpstreamBytes: c.upstreamBytes,
 		}

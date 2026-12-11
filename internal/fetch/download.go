@@ -43,6 +43,9 @@ type Request struct {
 	URI    string
 	Label  string
 	Source Source
+	// OnJoin 在本次请求复用他人进行中的下载时回调（发起者不回调）。
+	// 必须在这里回调而不是等 Fetch 返回：大对象要传几分钟，返回时早已看不到「等待」这件事。
+	OnJoin func()
 }
 
 // Downloader 维护「缓存键 → 进行中的下载」映射。
@@ -100,6 +103,9 @@ func (d *Downloader) Fetch(ctx context.Context, a *cache.Alias, req Request) (*D
 		dl.refs++
 		dl.mu.Unlock()
 		d.mu.Unlock()
+		if req.OnJoin != nil {
+			req.OnJoin()
+		}
 		if err := dl.waitReady(ctx); err != nil {
 			dl.Release()
 			return nil, err

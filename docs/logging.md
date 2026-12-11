@@ -7,7 +7,7 @@
 统一字段顺序，一行一个事件：
 
 ```
-<来源> <对端> <事件> <包@版本> <路径> <缓存状态> <状态码> <字节数> <耗时>
+<来源> <对端> <事件> <包@版本> <路径> <状态词> <状态码> <字节数> <耗时>
 ```
 
 | 字段 | 取值 | 说明 |
@@ -17,12 +17,12 @@
 | 事件 | `REQ` / `END` | 失败也用 `END`，原因由后面字段表达；`browser` 行只有 `REQ` |
 | 包@版本 | `numpy@2.3.1` / `numpy@*` / `-` | 索引页无版本写 `@*`；识别不出包名（未登记文件、apt 文件）写 `-`；同一次请求所有行相同，靠它配对 |
 | 路径 | `/pip/pypi/six/` / `/pip/pytorch/packages/49/d3/b844......typing_extensions-4.16.0-py3-none-any.whl` | 客户端请求的完整 URI；超过 32 字节时压成「前 32 字节`......`最后一段」，见下文「长路径压缩」 |
-| 缓存状态 | `hit` / `miss` / `stale` / `bypass` / `-` | 仅 `client` 行有；`stale` 只在该挂载点配了 `stale_on_error: true` 且回源失败时出现，默认策略下失败记 `miss` + 502；`-` 表示这次请求没走到缓存判定（非法路径、未登记文件） |
+| 状态词 | `REQ` 行写判定（`hit` / `miss`），`END` 行写终态（见下节） | 仅 `client` 行有；`-` 只出现在 `END` 行，表示没走到缓存判定（非法路径、未登记文件名） |
 | 耗时 | `114ms` / `9.8s` / `337ms/114.6s` | `REQ` 行不打印；upstream 行写两段 |
 
 源站只在 `upstream` 行的对端字段出现一次，`client` 行不再末尾括注——路径本身能看出是 pip 还是 apt，具体走了哪台上游看同一时刻的 `upstream` 行。
 
-`browser` 是浏览器、探活这类不进缓存的访问（未知挂载点 404 等）：进来就打一行 `REQ`，到路径字段结束，不打 `END`，也不带缓存状态与耗时：
+`browser` 是浏览器、探活这类不进缓存的访问（未知挂载点 404 等）：进来就打一行 `REQ`，到路径字段结束，不打 `END`，也不带状态词与耗时：
 
 ```shell
 browser 127.0.0.1 REQ - /favicon.ico
@@ -31,6 +31,29 @@ browser 127.0.0.1 REQ - /favicon.ico
 监控首页 `/`、管理接口 `/admin/*` 与 `/llms.txt`、`/capabilities.txt` **不写访问日志**：页面每 1 秒轮询一次，照常记录会淹没包流量；后台自身的错误另有 WARN 日志。
 
 判定只看路径首段，与 `routes.json` 当前内容无关：`/pip/pypi`（缺末尾斜杠）首段是 `pip`，也算 `client`，不因它最后走重定向而变成 `browser`。
+
+### END 行的终态词
+
+`REQ` 行在请求进入时就打，那时只确定「准备怎么给」，写的是**判定**（`hit` / `miss`）；`END` 行在收尾时打，写**终态**——最后真给成了什么。终态由「状态码 → 客户端是否断开 → 判定」三层推出，handler 的 21 个错误早退分支不逐个写词：
+
+| 终态 | 含义 | 计入 |
+|---|---|---|
+| `hit` | 本地有效副本直接发送 | `hits` |
+| `hit_revalidated` | 副本过期，带 ETag 问上游得 304，仍发本地副本 | `hits` |
+| `miss_fetched` | 回源成功并落盘 | `misses` |
+| `served_stale` | 回源失败，退回已过期的本地副本（当前总是这样，`stale_on_error` 尚未生效） | `misses` |
+| `bypass` | HEAD / Range / 条件请求透传，不落盘 | 不计 |
+| `upstream_error` | 回源连不上、上游 5xx、或 200 头部已发出而正文中断 | `fails` |
+| `not_found` | 上游 404/410，或本地产物不存在（pip 未登记的文件名、apt 挂载点根） | `fails` |
+| `local_error` | 自己的读盘失败（我们发出的 500，不含上游 500 原样透出） | `fails` |
+| `client_abort` | 客户端中途断开 | `aborts` |
+| `bad_request` | 方法或路径不合法（405 / 400） | 不计 |
+| `-` | 没走到任何缓存判定（补斜杠 301 这类不登记任务的路径） | 不计 |
+
+- 计数全部在 `END` 定格，进行中的大文件不会提前撑大 `hits`；页面瞬时值与日志 `END` 严格同源。
+- `hits + misses + fails` 是命中率分母，`bypass` 与 `bad_request` 不在其中（前者没读缓存对象，后者是客户端用错，不算服务侧失败）。
+- 响应头 `X-Pipevine-Cache` 仍是判定四值 `hit` / `miss` / `stale` / `bypass`，给 pip / apt 看，与这里的词表不同名不同集合；`stale` 对应终态 `served_stale`。
+- 监控页进行中的行用的是另一套**过程态**词（`running` / `refetching` / `revalidating` / `waiting` / `bypassing` / `stale_serving`），见 [监控接口文档](monitoring.md)。
 
 ### 级别颜色
 
@@ -56,9 +79,9 @@ client 127.0.0.1 REQ typing_extensions@4.16.0 /pip/pytorch/packages/49/d3/b844..
 ## 客户端 → 缓存
 
 ```shell
-# 没有缓存（miss）：进来就打 REQ，结束补 END
+# 没有缓存（miss）：进来就打 REQ，结束补 END（终态 miss_fetched）
 client 127.0.0.1 REQ charset-normalizer@* /pip/pypi/charset-normalizer/ miss
-client 127.0.0.1 END charset-normalizer@* /pip/pypi/charset-normalizer/ miss 200 1.6MB 114.4s
+client 127.0.0.1 END charset-normalizer@* /pip/pypi/charset-normalizer/ miss_fetched 200 1.6MB 114.4s
 
 # 有缓存且未超阈值（hit，≤400KB）：一行
 client 127.0.0.1 END idna@3.10 /pip/pypi/idna/idna-3.10-py3-none-any.whl hit 200 61.2KB 3ms
@@ -67,8 +90,8 @@ client 127.0.0.1 END idna@3.10 /pip/pypi/idna/idna-3.10-py3-none-any.whl hit 200
 client 127.0.0.1 REQ torch@2.5.1 /pip/pypi/torch/torch-2.5.1-cp312-cp312-manylinux1_x86_64.whl hit 180MB
 client 127.0.0.1 END torch@2.5.1 /pip/pypi/torch/torch-2.5.1-cp312-cp312-manylinux1_x86_64.whl hit 200 180MB 1.8s
 
-# 失败也有 END，避免日志只剩 REQ 看起来像卡死
-client 127.0.0.1 END certifi@2024.8.30 /pip/pypi/certifi/certifi-2024.8.30-py3-none-any.whl miss 502 0B 10.0s
+# 失败也有 END，且不再是「和成功同词的 miss」：状态码直接定格成 upstream_error
+client 127.0.0.1 END certifi@2024.8.30 /pip/pypi/certifi/certifi-2024.8.30-py3-none-any.whl upstream_error 502 0B 10.0s
 ```
 
 `REQ` 行只在体积已知时带长度（hit 带 `meta.Size`，miss 进来时还不知道，留空），长度一律以 `END` 行为准。
@@ -103,14 +126,14 @@ WARN /pip/pypi/ not-a-real-pkg-zzz@* https://pypi.org/simple/ no data (404), no 
 
 ## 分场景设计：客户端 → 缓存
 
-判定都在请求进入的那一刻完成：miss 看是否命中，hit 看已知 `Size`。没有"等一会儿再决定"的中间态，因此 `REQ` 的时间戳就是请求开始时刻。
+判定都在请求进入的那一刻完成：miss 看是否命中，hit 看已知 `Size`；结果好不好要到 `END` 才定格。所以 `REQ` 只可能是 `hit` / `miss`，终态词只在 `END` 出现，而 `REQ` 的时间戳仍然是请求开始时刻。
 
-| 场景 | 进来时已知 | 判定 | 行数 |
-|---|---|---|---|
-| 1 没有缓存（miss） | 未命中 | 不判，必回源 | 2：`REQ` 立即打，结束补 `END` |
-| 2 有缓存（hit） | `meta.Size` | `Size > 带宽×2s`（默认 400KB） | 未超 1 行 `END`；超过 2 行 |
-| 3 副本过期回源（stale） | 已过期 | 同场景 1 | 2 |
-| 4 HEAD 透传（bypass）或 HEAD 命中 | 无正文 | 不判（HEAD 一律不打 `REQ`） | 1 行 `END`；回源时另有 2 行 upstream |
+| 场景 | 进来时已知 | REQ 判定 | 行数 | END 终态 |
+|---|---|---|---|---|
+| 1 没有缓存 | 未命中 | `miss` | 2：`REQ` 立即打，结束补 `END` | `miss_fetched`；失败 `upstream_error` / `not_found` |
+| 2 有缓存（未过期） | `meta.Size` | `hit`，`Size > 带宽×2s`（默认 400KB）才补 `REQ` | 未超 1 行 `END`；超过 2 行 | `hit`；读盘失败 `local_error` |
+| 3 副本过期复验 | 已过期，带 ETag | `miss`（问过上游） | 2 | 304 → `hit_revalidated`，200 → `miss_fetched`，上游失败发旧副本 → `served_stale` |
+| 4 HEAD 透传（bypass）或 HEAD 命中 | 无正文 | 不判（HEAD 一律不打 `REQ`） | 1 行 `END`；回源时另有 2 行 upstream | `bypass`；失败 `upstream_error` |
 
 ### 场景 1：没有缓存 —— 一律两行
 
@@ -118,7 +141,7 @@ WARN /pip/pypi/ not-a-real-pkg-zzz@* https://pypi.org/simple/ no data (404), no 
 
 ```shell
 client 127.0.0.1 REQ six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl miss
-client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl miss 200 11.0KB 88ms
+client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl miss_fetched 200 11.0KB 88ms
 ```
 
 代价是冷装多几行：`pip install requests` 冷装约 15 行（5 个轮子 + 10 个索引页），热装只剩 5 行左右。
@@ -160,19 +183,20 @@ client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl mi
 
 ## 规则
 
-1. 没有缓存（含副本过期）的请求必定两行；有缓存按 `Size > 带宽×2s`（默认 400KB）决定，两行时先进 `REQ`；无论单行双行，失败都有 `END`。
+1. 没有缓存（含副本过期）的请求必定两行；有缓存按 `Size > 带宽×2s`（默认 400KB）决定，两行时先进 `REQ`；无论单行双行、成功失败都有 `END`。
 2. 单行请求只打 `END`，字段与双行版本完全一致，便于同一套 awk 处理。
 3. 时间语义固定：client 的耗时从收到请求算到最后一个字节发出；upstream 的 `a/b` 分别到响应头、到正文收完并落盘。
 4. 字节数 = 实际收发的正文字节，client 行是发给客户端的，upstream 行是从上游读入的。
 5. 源站只出现在 `upstream` 行的对端字段，`client` 行不重复括注。
-6. `browser` 只有进入时一行 `REQ`，没有 `END`、没有缓存状态与耗时；哪些请求算 `browser` 只看路径首段是否是协议名（`pip`、`apt`）。
+6. `browser` 只有进入时一行 `REQ`，没有 `END`、没有状态词与耗时；哪些请求算 `browser` 只看路径首段是否是协议名（`pip`、`apt`）。
+7. `REQ` 打判定词、`END` 打终态词，两套不混用；终态由状态码、客户端断开与判定依次推出，handler 的错误分支不各自选词。
 
 ## 实现位置
 
 | 文件 | 改动 |
 |---|---|
 | `internal/logging/logging.go` | 紧凑单行格式；终端下 WARN 黄 / ERROR 红（`isTerminal` 判定后自动关色）|
-| `internal/httpx/access.go` | 字段拼装、场景判定、`REQ`/`END` 事件、耗时两段、长路径压缩（`shortURI`） |
+| `internal/httpx/access.go` | 字段拼装、场景判定、`REQ`/`END` 事件、终态词（`terminalState`）、耗时两段、长路径压缩（`shortURI`） |
 | `internal/pip/handler.go` | 四个调用点：`serveIndex` / `serveFile` / `proxyHead` / `proxyHeadURL` |
 | `internal/pip/label.go` | 索引页产出补 `@*`（文件页已是 `name@version`） |
 | `internal/apt/handler.go` | 对齐同一套行格式 |
@@ -184,6 +208,7 @@ client 127.0.0.1 END six@1.16.0 /pip/pypi/six/six-1.16.0-py2.py3-none-any.whl mi
 ## 相对现状的改动
 
 - 事件从散文式的 `fetching upstream` / `took 337ms` 改为固定字段，便于 grep、awk 和看板。
+- `END` 行的状态词从「判定」换成「终态」：失败不再和成功回源同写 `miss`，非法请求与 4xx 也不再有 `done` 兜底。
 - `REQ` 行改为按场景打出：miss 必打、hit 仅超阈值（默认 400KB）时打，判定都在请求进入时完成，时间戳就是真实起点。
 - upstream 从「只报响应头耗时」改成 `337ms/114.6s` 两段，避免把 337ms 误读成整条请求的耗时。
 - `client` 行不再在末尾括注源站。

@@ -37,8 +37,7 @@ type Meta struct {
 	ContentType  string    `json:"content_type,omitempty"`
 	FetchedAt    time.Time `json:"fetched_at"`
 	// Mutable 为 true 表示可变对象（索引页 / Release 等），需要 TTL 复核。
-	Mutable bool  `json:"mutable"`
-	Hits    int64 `json:"hits,omitempty"`
+	Mutable bool `json:"mutable"`
 }
 
 // Fresh 判断对象是否在 TTL 内可直接命中。
@@ -62,20 +61,6 @@ type Store struct {
 
 // Root 返回缓存根绝对路径。
 func (s *Store) Root() string { return s.root }
-
-// FlushHits 把各挂载点尚未落盘的命中计数写进各自的 .pvmeta。
-// 进程退出时调用，避免最后几十秒的命中丢失。
-func (s *Store) FlushHits() {
-	s.mu.Lock()
-	aliases := make([]*Alias, 0, len(s.alias))
-	for _, a := range s.alias {
-		aliases = append(aliases, a)
-	}
-	s.mu.Unlock()
-	for _, a := range aliases {
-		a.FlushHits()
-	}
-}
 
 // Open 打开（并初始化）缓存根目录，清理上次残留的临时文件。
 func Open(root string, log *slog.Logger) (*Store, error) {
@@ -138,9 +123,13 @@ func (s *Store) Alias(proto, id string, quota int64) (*Alias, error) {
 	}
 	a := &Alias{
 		id: id, proto: proto, dir: dir, quota: quota, log: s.log,
-		pending: map[string]int64{},
+		index: map[string]*IndexObject{},
 	}
-	a.used = a.measure()
+	used, err := a.buildIndex()
+	if err != nil {
+		return nil, fmt.Errorf("扫描缓存目录 %s: %w", dir, err)
+	}
+	a.used = used
 	s.alias[key] = a
 	return a, nil
 }
@@ -155,18 +144,19 @@ type Alias struct {
 	mu   sync.Mutex
 	used int64
 
-	// metaMu 串行化 .pvmeta 的「读旧值 + 写新值」，避免命中计数回写覆盖
+	// index 是缓存清单：启动时扫描建立基线，之后由写入、删除、淘汰与命中增量维护。
+	// 监控后台读它而不是扫盘。indexMu 与 mu 从不嵌套，避免命中热路径和配额账争锁。
+	indexMu   sync.Mutex
+	index     map[string]*IndexObject
+	structRev int64
+
+	// metaMu 串行化 .pvmeta 的「读旧值 + 写新值」，避免元数据回写覆盖
 	// 同时发生的 Commit 元数据（ETag / Size 等）。
 	metaMu sync.Mutex
-
-	// pending 是尚未落盘的命中次数（键 → 次数），由后台定时合并进 .pvmeta。
-	pending   map[string]int64
-	pendingMu sync.Mutex
 
 	trimMu   sync.Mutex
 	lastTrim time.Time
 	trimOnce sync.Once
-	hitOnce  sync.Once
 }
 
 // Dir 返回该别名的缓存目录。
@@ -229,23 +219,54 @@ func (a *Alias) AddUsed(delta int64) {
 	a.mu.Unlock()
 }
 
-// measure 统计当前占用（启动时一次）。
-func (a *Alias) measure() int64 {
+// buildIndex 在创建挂载点存储区时扫描一遍目录，同时得出占用基线与缓存清单。
+// 返回的 size 是对象自身字节数（不含 .pvmeta），与淘汰用的增量账同口径。
+//
+// _maps 是 pip 的「文件名 → 上游 URL」登记表，不是可下载对象，不进清单
+// （它的字节仍计入淘汰账，见 trimLocked）。
+func (a *Alias) buildIndex() (int64, error) {
 	var total int64
-	_ = filepath.WalkDir(a.dir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	err := filepath.WalkDir(a.dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if path != a.dir && (d.Name() == "_tmp" || d.Name() == "_maps") {
+				return filepath.SkipDir
+			}
 			return nil
 		}
-		if strings.HasSuffix(path, MetaSuffix) || strings.HasSuffix(path, MetaSuffix+".tmp") ||
-			strings.Contains(path, string(os.PathSeparator)+"_tmp"+string(os.PathSeparator)) {
+		if strings.HasSuffix(path, MetaSuffix) || strings.HasSuffix(path, MetaSuffix+".tmp") {
 			return nil
 		}
-		if info, err := d.Info(); err == nil {
-			total += info.Size()
+		info, ierr := d.Info()
+		if ierr != nil {
+			return ierr
 		}
+		key, rerr := filepath.Rel(a.dir, path)
+		if rerr != nil {
+			return rerr
+		}
+		key = filepath.ToSlash(key)
+		// 重启后没有访问记录，先用 mtime 垫最近访问时间，让清单一开始就有顺序。
+		e := &IndexObject{Key: key, Size: info.Size(), LastAccess: info.ModTime()}
+		// 单个 .pvmeta 读不出来不影响对象本身：物理信息留空，清单仍展示该对象。
+		if m, merr := a.LoadMeta(key); merr == nil && m != nil {
+			e.Upstream = m.Upstream
+			e.FetchedAt = m.FetchedAt
+			e.Mutable = m.Mutable
+		} else if merr != nil && a.log != nil {
+			a.log.Warn("read object metadata failed", "key", key, "err", merr)
+		}
+		a.index[key] = e
+		total += info.Size()
 		return nil
 	})
-	return total
+	if err != nil {
+		return 0, err
+	}
+	a.structRev = int64(len(a.index))
+	return total, nil
 }
 
 // ValidKey 校验缓存键：必须是挂载点内的相对路径。
@@ -326,57 +347,63 @@ func (a *Alias) SaveMeta(key string, m *Meta) error {
 	return os.Rename(tmp, mp)
 }
 
-// Object 是缓存目录里一个已落盘对象（不含 .pvmeta 与 _tmp 中间文件）。
-type Object struct {
-	Key     string
-	Size    int64
-	ModTime time.Time
-	// Meta 为 nil 表示旁文件不存在（例如历史对象或手工投放的文件）。
-	Meta *Meta
-	// MetaErr 记录旁文件损坏的原因；此时 Meta 为 nil，但对象本身仍然可命中。
-	MetaErr string
+// IndexObject 是缓存清单里的一项。物理信息随写入更新，
+// 命中数与最近访问时间只在内存累计，重启归零。
+type IndexObject struct {
+	Key        string
+	Size       int64
+	Upstream   string
+	FetchedAt  time.Time
+	Mutable    bool
+	Hits       int64
+	LastAccess time.Time
 }
 
-// Objects 扫描该挂载点的缓存对象，供只读监控后台展示。
-// 返回的 Key 与命中时使用的缓存键一致；顺序由调用方决定。
-func (a *Alias) Objects() ([]Object, error) {
-	var objects []Object
-	err := filepath.WalkDir(a.dir, func(p string, d os.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			if p != a.dir && d.Name() == "_tmp" {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if strings.HasSuffix(p, MetaSuffix) || strings.HasSuffix(p, MetaSuffix+".tmp") {
-			return nil
-		}
-		info, ierr := d.Info()
-		if ierr != nil {
-			return ierr
-		}
-		key, rerr := filepath.Rel(a.dir, p)
-		if rerr != nil {
-			return rerr
-		}
-		key = filepath.ToSlash(key)
-		obj := Object{Key: key, Size: info.Size(), ModTime: info.ModTime()}
-		m, merr := a.LoadMeta(key)
-		if merr != nil {
-			obj.MetaErr = merr.Error()
-		} else {
-			obj.Meta = m
-		}
-		objects = append(objects, obj)
-		return nil
-	})
-	if err != nil {
-		return nil, err
+// Index 返回缓存清单的副本，顺序不保证；包名与类型等展示口径由调用方翻译。
+func (a *Alias) Index() []IndexObject {
+	a.indexMu.Lock()
+	defer a.indexMu.Unlock()
+	out := make([]IndexObject, 0, len(a.index))
+	for _, e := range a.index {
+		out = append(out, *e)
 	}
-	return objects, nil
+	return out
+}
+
+// StructRev 在清单增删条目时变化，供监控后台判断派生计数是否需要重算；
+// 只动命中数与最近访问时间不会改变它。
+func (a *Alias) StructRev() int64 {
+	a.indexMu.Lock()
+	defer a.indexMu.Unlock()
+	return a.structRev
+}
+
+// indexPut 登记（或覆盖）一个对象的物理信息。已有条目的命中数与最近访问时间保留：
+// 可变对象被 200 刷新覆盖时不应把累计命中清零。
+func (a *Alias) indexPut(key string, m *Meta) {
+	a.indexMu.Lock()
+	defer a.indexMu.Unlock()
+	e, ok := a.index[key]
+	if !ok {
+		e = &IndexObject{Key: key}
+		a.index[key] = e
+		a.structRev++
+	}
+	e.Size = m.Size
+	e.Upstream = m.Upstream
+	e.FetchedAt = m.FetchedAt
+	e.Mutable = m.Mutable
+}
+
+// indexDel 移除条目：显式删除与配额淘汰都走这里。
+func (a *Alias) indexDel(key string) {
+	a.indexMu.Lock()
+	defer a.indexMu.Unlock()
+	if _, ok := a.index[key]; !ok {
+		return
+	}
+	delete(a.index, key)
+	a.structRev++
 }
 
 // Open 打开缓存对象；不存在时返回 (nil, nil, nil)。
@@ -405,88 +432,26 @@ func (a *Alias) Open(key string) (*os.File, *Meta, error) {
 	return f, m, nil
 }
 
-// Touch 记录一次命中：内存里累加计数，磁盘命中数由 FlushHits 周期性合并。
-// 每次都写 .pvmeta 会把命中热路径变成磁盘写，代价远高于收益。
+// Touch 记一次命中：只更新内存清单的命中数与最近访问时间，不碰磁盘。
+// 清单里没有该键时（对象是启动后手工放进目录的）按 m 补建一条，避免清单漏项。
 func (a *Alias) Touch(key string, m *Meta) {
-	if m != nil {
-		m.Hits++
-	}
-	a.pendingMu.Lock()
-	if a.pending == nil {
-		a.pending = map[string]int64{}
-	}
-	a.pending[key]++
-	a.pendingMu.Unlock()
-
-	// 用 mtime 作为最近访问时间的低成本标记，供淘汰排序使用。
-	if p, err := a.Path(key); err == nil {
-		now := time.Now()
-		_ = os.Chtimes(p, now, now)
-	}
-}
-
-// FlushHits 把内存里的命中增量合并进各对象的 .pvmeta。
-// 写失败时放回 pending，下一轮重试；对象已被淘汰则直接丢弃。
-func (a *Alias) FlushHits() {
-	a.pendingMu.Lock()
-	pending := a.pending
-	a.pending = map[string]int64{}
-	a.pendingMu.Unlock()
-	if len(pending) == 0 {
-		return
-	}
-
-	for key, n := range pending {
-		a.metaMu.Lock()
-		m, err := a.LoadMeta(key)
-		if err != nil {
-			a.metaMu.Unlock()
-			a.pendingMu.Lock()
-			a.pending[key] += n
-			a.pendingMu.Unlock()
-			if a.log != nil {
-				a.log.Warn("读取命中计数失败", "key", key, "err", err)
-			}
-			continue
+	now := time.Now()
+	a.indexMu.Lock()
+	defer a.indexMu.Unlock()
+	e, ok := a.index[key]
+	if !ok {
+		e = &IndexObject{Key: key}
+		a.index[key] = e
+		a.structRev++
+		if m != nil {
+			e.Size = m.Size
+			e.Upstream = m.Upstream
+			e.FetchedAt = m.FetchedAt
+			e.Mutable = m.Mutable
 		}
-		if m == nil {
-			// 对象已不存在（被淘汰或手工删除），命中数随对象一起消失。
-			a.metaMu.Unlock()
-			continue
-		}
-		m.Hits += n
-		if err := a.SaveMeta(key, m); err != nil {
-			a.metaMu.Unlock()
-			a.pendingMu.Lock()
-			a.pending[key] += n
-			a.pendingMu.Unlock()
-			if a.log != nil {
-				a.log.Warn("写回命中计数失败", "key", key, "err", err)
-			}
-			continue
-		}
-		a.metaMu.Unlock()
 	}
-}
-
-// StartHitFlusher 周期性地把命中计数写进 .pvmeta。
-// 幂等：热重载会反复调用，只有第一次真正启动协程。
-func (a *Alias) StartHitFlusher(every time.Duration, stop <-chan struct{}) {
-	a.hitOnce.Do(func() {
-		go func() {
-			t := time.NewTicker(every)
-			defer t.Stop()
-			for {
-				select {
-				case <-stop:
-					a.FlushHits()
-					return
-				case <-t.C:
-					a.FlushHits()
-				}
-			}
-		}()
-	})
+	e.Hits++
+	e.LastAccess = now
 }
 
 // Delete 删除缓存对象及其元数据。
@@ -498,13 +463,10 @@ func (a *Alias) Delete(key string) {
 	a.metaMu.Lock()
 	defer a.metaMu.Unlock()
 
-	a.pendingMu.Lock()
-	delete(a.pending, key)
-	a.pendingMu.Unlock()
-
 	info, _ := os.Stat(p)
 	if err := os.Remove(p); err == nil {
 		os.Remove(p + MetaSuffix)
+		a.indexDel(key)
 		if info != nil {
 			a.mu.Lock()
 			a.used -= info.Size()
@@ -558,16 +520,14 @@ func (a *Alias) Commit(key, tmpPath string, m *Meta) error {
 	a.used += m.Size
 	a.mu.Unlock()
 
-	// 保留已有命中数：可变对象刷新（200 覆盖）不应把历史命中清零。
+	// indexPut 保留清单里已有的命中数与最近访问时间：可变对象刷新不应把累计命中清零。
 	a.metaMu.Lock()
-	if oldMeta, merr := a.LoadMeta(key); merr == nil && oldMeta != nil {
-		m.Hits += oldMeta.Hits
-	}
 	err = a.SaveMeta(key, m)
 	a.metaMu.Unlock()
 	if err != nil {
 		return err
 	}
+	a.indexPut(key, m)
 	a.maybeTrim()
 	return nil
 }
@@ -595,7 +555,8 @@ type victim struct {
 	mod  time.Time
 }
 
-// trimLocked 按最近访问时间（mtime）淘汰，直到回落到配额的 90%。
+// trimLocked 按 mtime 淘汰（命中不再刷 mtime，所以这实际是按写入时间的先进先出），
+// 直到回落到配额的 90%。
 func (a *Alias) trimLocked() {
 	var (
 		total   int64
@@ -644,6 +605,10 @@ func (a *Alias) trimLocked() {
 			continue
 		}
 		os.Remove(v.path + MetaSuffix)
+		// 淘汰直接删文件，不经过 Delete：这里补上清单，否则缓存清单会留下幽灵对象。
+		if key, kerr := filepath.Rel(a.dir, v.path); kerr == nil {
+			a.indexDel(filepath.ToSlash(key))
+		}
 		total -= v.size
 		a.mu.Lock()
 		a.used -= v.size

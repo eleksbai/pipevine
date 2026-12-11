@@ -9,9 +9,10 @@
 <title>Pipevine · 监控概览</title>
 <script>
 try {
-  if (localStorage.getItem('pipevine-theme') === 'dark') {
-    document.documentElement.setAttribute('data-theme', 'dark');
-  }
+  var theme = localStorage.getItem('pipevine-theme');
+  if (theme !== 'light' && theme !== 'dark') theme = 'auto';
+  if (theme === 'auto') theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  document.documentElement.setAttribute('data-theme', theme);
 } catch (e) {}
 </script>
 <style>
@@ -140,7 +141,7 @@ try {
     flex: none;
   }
   .icon-btn:hover { background: var(--bg-mute); color: var(--text); }
-  .icon-btn svg { width: 18px; height: 18px; }
+  .topbar-right .icon-btn svg { width: 20px; height: 20px; }
   html[data-theme="light"] .icon-sun { display: none; }
   html[data-theme="dark"] .icon-moon { display: none; }
 
@@ -159,6 +160,8 @@ try {
   .btn.primary { background: var(--accent); border-color: transparent; color: #fff; }
   .btn.primary:hover { background: var(--accent-strong); }
   .btn.small { height: 30px; padding: 0 11px; font-size: 12.5px; }
+  .btn.ghost { border-color: transparent; background: transparent; color: var(--text-mute); }
+  .btn.ghost:hover { background: var(--bg-mute); color: var(--text); }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
 
   /* ------------------------------------------------ page */
@@ -209,7 +212,7 @@ try {
   /* ------------------------------------------------ summary */
   .stats {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     margin-bottom: 14px;
     background: var(--panel);
     border: 1px solid var(--border);
@@ -308,15 +311,17 @@ try {
   .tasks-wrap { max-height: clamp(360px, 48vh, 680px); }
   .packages-wrap { max-height: clamp(360px, 62vh, 760px); }
   table { width: 100%; border-collapse: collapse; }
-  .tasks table { min-width: 760px; table-layout: fixed; }
+  .tasks table { min-width: 1180px; table-layout: fixed; }
   .tasks th, .tasks td { padding-left: 10px; padding-right: 10px; }
+  /* 列宽含单元格左右内边距各 10px，固定列合计 1062，剩下的资源列自适应；
+     min-width 给资源列留至少 118px，容器再窄就横向滚动而不是把它压成 0。 */
   .tasks th:nth-child(1) { width: 140px; }
-  .tasks th:nth-child(2) { width: 70px; }
-  .tasks th:nth-child(3) { width: 132px; }
-  .tasks th:nth-child(4) { width: 160px; }
+  .tasks th:nth-child(2) { width: 74px; }
+  .tasks th:nth-child(3) { width: 122px; }
+  .tasks th:nth-child(4) { width: 350px; }
   .tasks th:nth-child(6) { width: 164px; }
   .tasks th:nth-child(7) { width: 102px; }
-  .tasks th:nth-child(8) { width: 70px; }
+  .tasks th:nth-child(8) { width: 110px; }
   .tasks td:nth-child(3),
   .tasks td:nth-child(4),
   .tasks td:nth-child(5) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -364,33 +369,34 @@ try {
   .tag.proto { background: var(--accent-soft); color: var(--accent-strong); }
   .tag-normal { background: var(--bg-mute); color: var(--text-mute); }
   .tag-cache { background: var(--accent-soft); color: var(--accent-strong); }
-  .st-hit { background: var(--success-soft); color: var(--success); }
-  .st-miss { background: var(--warn-soft); color: var(--warn); }
-  .st-stale { background: var(--danger-soft); color: var(--danger); }
-  .st-bypass { background: var(--bg-mute); color: var(--text-mute); }
-  .st-running { background: var(--accent-soft); color: var(--accent-strong); }
-  .st-done { background: var(--success-soft); color: var(--success); }
-  .st-failed { background: var(--danger-soft); color: var(--danger); }
-  .st-canceled { background: var(--bg-mute); color: var(--text-mute); }
+  /* 状态配色即分组：过程态一律蓝，终态按结果分绿 / 琥珀 / 红 / 灰。 */
+  .st-process { background: var(--accent-soft); color: var(--accent-strong); }
+  .st-hit, .st-hit_revalidated, .st-miss_fetched, .st-done { background: var(--success-soft); color: var(--success); }
+  .st-served_stale { background: var(--warn-soft); color: var(--warn); }
+  .st-upstream_error, .st-not_found, .st-local_error, .st-failed {
+    background: var(--danger-soft); color: var(--danger);
+  }
+  .st-bypass, .st-client_abort, .st-bad_request { background: var(--bg-mute); color: var(--text-mute); }
 
   /* ------------------------------------------------ mounts */
   .mounts-panel { display: flex; flex-direction: column; min-height: 0; }
   .mounts-wrap { max-height: clamp(260px, 36vh, 400px); }
-  .mounts-table { min-width: 1016px; table-layout: fixed; }
+  .mounts-table { min-width: 1072px; table-layout: fixed; }
   .mounts-table th:nth-child(1) { width: 46px; }
   .mounts-table th:nth-child(2) { width: 182px; }
   .mounts-table th:nth-child(3) { width: 98px; }
-  .mounts-table th:nth-child(4) { width: 82px; }
-  .mounts-table th:nth-child(5) { width: 124px; }
-  .mounts-table th:nth-child(6) { width: 42px; }
-  .mounts-table th:nth-child(7) { width: 64px; }
-  .mounts-table th:nth-child(8) { width: 76px; }
+  .mounts-table th:nth-child(4) { width: 56px; }
+  .mounts-table th:nth-child(5) { width: 82px; }
+  .mounts-table th:nth-child(6) { width: 124px; }
+  .mounts-table th:nth-child(7) { width: 42px; }
+  .mounts-table th:nth-child(8) { width: 64px; }
+  .mounts-table th:nth-child(9) { width: 76px; }
   .mounts-table th { padding: 8px 10px; }
   .mounts-table th.btn-col { width: 80px; padding: 8px 2px; text-align: center; }
   .mounts-table th.btn-col:last-child { width: 66px; }
   .mounts-table td { padding: 8px 10px; vertical-align: middle; white-space: nowrap; }
-  .mounts-table th:nth-child(n+3):nth-child(-n+8),
-  .mounts-table td:nth-child(n+3):nth-child(-n+8) { padding-left: 6px; padding-right: 6px; }
+  .mounts-table th:nth-child(n+3):nth-child(-n+9),
+  .mounts-table td:nth-child(n+3):nth-child(-n+9) { padding-left: 6px; padding-right: 6px; }
   .mounts-table td.act { padding: 8px 2px; text-align: center; }
   .mounts-table td.act .copy-btn { height: 26px; padding: 0 4px; font-size: 12px; }
   .mounts-table td.act .copy-btn.copy-label-btn { width: auto; gap: 3px; }
@@ -400,11 +406,14 @@ try {
   .mt-ups { min-width: 0; cursor: pointer; }
   .mt-ups:hover .mt-up { color: var(--accent-strong); }
   .mt-up { color: var(--text-mute); font: 12px/1.5 var(--mono); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* 折叠掉完整内容的单元格：点开就地展开浮层，与 .mt-ups 同一套可点击提示。 */
+  td.pop-cell { cursor: pointer; }
+  td.pop-cell:hover { color: var(--accent-strong); }
   .cell-pop {
     position: fixed;
     z-index: 40;
     width: max-content;
-    max-width: min(880px, calc(100vw - 24px));
+    max-width: calc(100vw - 24px);
     min-width: 260px;
     max-height: min(62vh, 480px);
     overflow: auto;
@@ -504,6 +513,7 @@ try {
     .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .stat:nth-child(2) { border-right: 0; }
     .stat:nth-child(-n+2) { border-bottom: 1px solid var(--border); }
+    .stat:nth-child(3) { grid-column: 1 / -1; }
     .page-head { align-items: flex-start; flex-direction: column; gap: 10px; }
     .agent-inline { flex: none; width: 100%; justify-content: flex-start; }
     .agent-copy { justify-content: flex-start; }
@@ -590,8 +600,8 @@ try {
     <span class="top-meta">内网</span>
   </div>
   <div class="topbar-right">
-    <button id="pause" class="btn small" type="button">暂停刷新</button>
-    <button id="theme" class="icon-btn" type="button" title="切换为深色" aria-label="切换为深色">
+    <button id="pause" class="btn small ghost" type="button">暂停刷新</button>
+    <button id="theme" class="icon-btn" type="button" title="颜色模式：跟随系统，点击切到浅色" aria-label="颜色模式：跟随系统，点击切到浅色">
       <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="4"></circle>
         <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
@@ -628,11 +638,6 @@ try {
       <div class="stat-k">缓存占用</div>
       <div class="stat-v" id="k-used">—</div>
       <div class="stat-s" id="k-used-sub">—</div>
-    </div>
-    <div class="stat">
-      <div class="stat-k">挂载点</div>
-      <div class="stat-v" id="k-mounts">—</div>
-      <div class="stat-s" id="k-mounts-sub">—</div>
     </div>
     <div class="stat">
       <div class="stat-k">命中 / 未命中</div>
@@ -680,7 +685,9 @@ try {
           <table class="mounts-table">
             <thead><tr>
               <th>协议</th><th>挂载点</th>
-              <th>占用/配额</th><th>命中/未命中</th><th>下发/回源</th>
+              <th>占用/配额</th>
+              <th title="去重后的包名数">包数</th>
+              <th title="命中 / 未命中；失败与断开悬停单元格查看">命中/未命中</th><th>下发/回源</th>
               <th>TTL</th><th>404 策略</th>
               <th title="stale_on_error：上游全部失败时退回已过期的本地副本，而不是返回 502；当前版本尚未生效">旧副本回退</th><th>上游</th>
               <th class="btn-col"></th><th class="btn-col"></th><th class="btn-col"></th>
@@ -763,13 +770,17 @@ try {
     tr.appendChild(c);
     tbody.appendChild(tr);
   }
+  // fmtBytes 按 1024 进制自动选档，显示值恒 < 1000：四舍五入会进位到 1000 时升一档，
+  // 所以 1048575999 写 0.98 GB 而不是 1000.0 MB。KB/MB 一位小数，GB 及以上两位。
   function fmtBytes(n) {
     if (n === null || n === undefined || isNaN(n) || Number(n) < 0) return '—';
     n = Number(n);
     if (n < 1024) return n + ' B';
-    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
-    if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
-    return (n / 1073741824).toFixed(2) + ' GB';
+    var units = ['KB', 'MB', 'GB', 'TB'];
+    for (var i = 0; i < units.length; i++) {
+      var s = (n / Math.pow(1024, i + 1)).toFixed(i >= 2 ? 2 : 1);
+      if (Number(s) < 1000 || i === units.length - 1) return s + ' ' + units[i];
+    }
   }
   function fmtRate(n) { return fmtBytes(n) + '/s'; }
   function fmtTime(iso) {
@@ -901,30 +912,39 @@ try {
   }
 
   /* -------------------------------------------------- theme / agent */
-  function currentTheme() {
-    return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+  var THEME_MODES = ['auto', 'light', 'dark'];
+  var THEME_NAMES = { auto: '跟随系统', light: '浅色', dark: '深色' };
+  var darkScheme = matchMedia('(prefers-color-scheme: dark)');
+
+  function themeMode() {
+    var saved;
+    try { saved = localStorage.getItem('pipevine-theme'); } catch (e) { return 'auto'; }
+    return saved === 'light' || saved === 'dark' ? saved : 'auto';
   }
-  function updateThemeButton() {
-    var dark = currentTheme() === 'dark';
+
+  function nextThemeMode(mode) {
+    return THEME_MODES[(THEME_MODES.indexOf(mode) + 1) % THEME_MODES.length];
+  }
+
+  function applyTheme() {
+    var mode = themeMode();
+    document.documentElement.setAttribute('data-theme',
+      mode === 'auto' ? (darkScheme.matches ? 'dark' : 'light') : mode);
+    var label = '颜色模式：' + THEME_NAMES[mode] + '，点击切到' + THEME_NAMES[nextThemeMode(mode)];
     var btn = $('theme');
-    var label = dark ? '切换为浅色' : '切换为深色';
     btn.title = label;
     btn.setAttribute('aria-label', label);
+    return mode;
   }
+
   function initTheme() {
-    try {
-      var saved = localStorage.getItem('pipevine-theme');
-      if (saved === 'dark' || saved === 'light') {
-        document.documentElement.setAttribute('data-theme', saved);
-      }
-    } catch (e) {}
-    updateThemeButton();
+    var mode = applyTheme();
     $('theme').addEventListener('click', function () {
-      var next = currentTheme() === 'dark' ? 'light' : 'dark';
-      document.documentElement.setAttribute('data-theme', next);
-      try { localStorage.setItem('pipevine-theme', next); } catch (e) {}
-      updateThemeButton();
+      try { localStorage.setItem('pipevine-theme', nextThemeMode(mode)); } catch (e) {}
+      mode = applyTheme();
     });
+    // 跟随系统时系统换档要立刻跟上；固定浅色或深色则忽略。
+    darkScheme.addEventListener('change', function () { mode = applyTheme(); });
   }
   function initAgent() {
     wireCopy($('copy-root'), function () { return location.origin + '/'; });
@@ -936,7 +956,9 @@ try {
     var mounts = d.mounts || [];
     var hits = t.hits || 0;
     var misses = t.misses || 0;
-    var total = hits + misses;
+    var fails = t.fails || 0;
+    var aborts = t.aborts || 0;
+    var total = hits + misses + fails;
     var pct = total > 0 ? Math.round(hits / total * 100) : null;
 
     $('k-used').textContent = fmtBytes(t.used_bytes);
@@ -948,18 +970,20 @@ try {
     subLine.classList.toggle('warn', !!disk.warning);
     subLine.title = '缓存目录所在文件系统：总量 ' + fmtBytes(disk.total_bytes) + ' · 可用 ' + fmtBytes(disk.free_bytes);
 
-    $('k-mounts').textContent = mounts.length;
-    $('k-mounts-sub').textContent = '缓存根 ' + d.cache_dir;
-
     $('k-hits').textContent = hits + ' / ' + misses;
-    $('k-hits-sub').textContent = '命中率 ' + (pct === null ? '—' : pct + '%') +
+    var failNote = '';
+    if (fails) failNote += ' · 失败 ' + fails;
+    if (aborts) failNote += ' · 断开 ' + aborts;
+    var hitLine = $('k-hits-sub');
+    hitLine.textContent = '命中率 ' + (pct === null ? '—' : pct + '%') + failNote +
       ' · 下发 ' + fmtBytes(t.bytes_served) + ' · 回源 ' + fmtBytes(t.upstream_bytes);
+    hitLine.title = '命中率 = 命中 / (命中 + 未命中 + 失败)；透传与非法请求不计入，断开单列';
 
     $('k-tasks').textContent = (t.client_tasks || 0) + ' / ' + (t.download_tasks || 0);
     $('k-tasks-sub').textContent = '下行 ' + fmtRate(t.client_rate) + ' · 回源 ' + fmtRate(t.download_rate);
 
     $('meta').textContent = '监听 ' + d.listen + ' · 已运行 ' + fmtDuration(d.uptime_seconds) +
-      ' · 更新于 ' + fmtTime(d.now);
+      ' · 更新于 ' + fmtTime(d.now) + ' · 缓存根 ' + d.cache_dir;
 
     renderMounts(mounts);
     renderChips(mounts);
@@ -987,7 +1011,7 @@ try {
     box.textContent = '';
     state.mountNodes = new Map();
     if (!mounts.length) {
-      emptyRow(box, 12, '没有挂载点');
+      emptyRow(box, 13, '没有挂载点');
       return;
     }
     mounts.forEach(function (m) {
@@ -1026,6 +1050,25 @@ try {
     ex.appendChild(exHead);
     ex.appendChild(el('pre', 'example-cmd', item.text));
     return ex;
+  }
+
+  // popCell 给折叠了完整内容的单元格接上点击浮层：就地展开、按内容自动撑宽，值逐行可复制。
+  // 浮层是点击那一刻的快照——任务表每秒整表重建，不跟随单元格移动，点浮层外即关。
+  function popCell(cell, title, pairs) {
+    cell.classList.add('pop-cell');
+    cell.addEventListener('click', function (e) {
+      e.stopPropagation();
+      openMountPop(cell, function (pop) {
+        pop.appendChild(el('h4', '', title));
+        pairs.forEach(function (p) {
+          if (p[1] === null || p[1] === undefined || p[1] === '') return;
+          var line = el('div', 'pop-line');
+          line.appendChild(el('span', '', p[0] + '：' + p[1]));
+          line.appendChild(copyButton(p[1]));
+          pop.appendChild(line);
+        });
+      });
+    });
   }
 
   var mountPop = null;
@@ -1097,6 +1140,11 @@ try {
     var used = el('div', 'mt-stat');
     cUsed.appendChild(used);
     tr.appendChild(cUsed);
+
+    var cPkgs = el('td');
+    var pkgs = el('div', 'mt-stat');
+    cPkgs.appendChild(pkgs);
+    tr.appendChild(cPkgs);
 
     var cHits = el('td');
     var hits = el('div', 'mt-stat');
@@ -1180,7 +1228,7 @@ try {
     });
     tr.appendChild(actionCell(infoBtn));
 
-    return { root: tr, used: used, hits: hits, traffic: traffic };
+    return { root: tr, used: used, pkgs: pkgs, hits: hits, traffic: traffic };
   }
 
   function actionCell(btn) {
@@ -1194,10 +1242,14 @@ try {
     if (!node) return;
     var quota = m.quota_bytes > 0 ? fmtBytes(m.quota_bytes) : '不限';
     node.used.textContent = fmtBytes(m.used_bytes) + '/' + quota;
+    node.pkgs.textContent = String(m.packages || 0);
     node.hits.textContent = (m.hits || 0) + '/' + (m.misses || 0);
+    var hitNote = '命中 ' + (m.hits || 0) + ' · 未命中 ' + (m.misses || 0) +
+      ' · 失败 ' + (m.fails || 0) + ' · 断开 ' + (m.aborts || 0);
     node.traffic.textContent = fmtBytes(m.bytes_served) + '/' + fmtBytes(m.upstream_bytes);
     node.used.title = node.used.textContent;
-    node.hits.title = node.hits.textContent;
+    node.pkgs.title = node.pkgs.textContent;
+    node.hits.title = hitNote;
     node.traffic.title = node.traffic.textContent;
   }
 
@@ -1237,12 +1289,30 @@ try {
   }
 
   /* -------------------------------------------------- recent tasks */
+  // 过程态（蓝）：任务还在跑；终态（绿/琥珀/红/灰）：Access.End 落定的结果词。
+  var STATE_LABELS = {
+    running: '传输中', refetching: '回源中', revalidating: '校验中',
+    waiting: '等待回源', bypassing: '透传中', stale_serving: '兜底发送中',
+    hit: '命中', hit_revalidated: '命中·未变', miss_fetched: '回源成功',
+    served_stale: '旧副本兜底', bypass: '透传', not_found: '不存在',
+    upstream_error: '回源失败', local_error: '本地读盘失败',
+    client_abort: '客户端断开', bad_request: '请求非法',
+    done: '完成', failed: '失败', '-': '未判定'
+  };
+  var PROCESS_STATES = {
+    running: 1, refetching: 1, revalidating: 1,
+    waiting: 1, bypassing: 1, stale_serving: 1
+  };
+
   function stateTag(s) {
-    var labels = {
-      hit: '命中', miss: '回源', stale: '旧副本', bypass: '透传',
-      running: '进行中', done: '完成', failed: '失败', canceled: '已取消'
-    };
-    return el('span', 'tag st-' + (s || 'hit'), labels[s] || s || '—');
+    var label = STATE_LABELS[s] || s || '—';
+    var cls = 'tag';
+    if (!s || s === '-' || !STATE_LABELS[s]) cls += ' tag-normal';
+    else if (PROCESS_STATES[s]) cls += ' st-process';
+    else cls += ' st-' + s;
+    var tag = el('span', cls, label);
+    if (PROCESS_STATES[s]) tag.title = '过程态';
+    return tag;
   }
 
   function taskList(d) {
@@ -1263,6 +1333,16 @@ try {
     return list;
   }
 
+  // pkgCell 保证「包」列只出现包名版本或子资源名，绝不出现路径：label 形如 six@1.10.0 /
+  // six@* 时不含 '/'，整段就是答案；label 为空（apt 客户端行、pip 根索引）或是 apt 的
+  // 仓库内路径时取最后一段，索引页统一写「索引页」。完整值在浮层里。
+  function pkgCell(t) {
+    var v = (t.label || t.key || t.uri || '').split('?')[0].split('#')[0].replace(/\/+$/, '');
+    var seg = v.slice(v.lastIndexOf('/') + 1);
+    if (!seg || seg === 'index.html') return '索引页';
+    return seg;
+  }
+
   function taskRow(t) {
     var tr = el('tr');
     if (!t.finished_at) tr.className = 'running';
@@ -1276,12 +1356,17 @@ try {
       t.kind === 'download' ? '回源' : '客户端'));
     tr.appendChild(type);
 
+    var popTitle = (t.mount || '—') + ' · ' + (t.kind === 'download' ? '回源' : '客户端');
+    var popPairs = [['挂载点', t.mount], ['包名版本', t.label], ['缓存键', t.key],
+      ['请求 URI', t.uri], ['上游', t.upstream],
+      ['客户端', [t.client, t.agent].filter(Boolean).join(' · ')]];
+
     var mount = td(t.mount, 'mono');
-    mount.title = t.mount || '';
+    popCell(mount, popTitle, popPairs);
     tr.appendChild(mount);
 
-    var pkg = td(t.label || t.key || '—');
-    pkg.title = [t.label, t.key].filter(Boolean).join('\n') || '—';
+    var pkg = td(pkgCell(t));
+    popCell(pkg, popTitle, popPairs);
     tr.appendChild(pkg);
 
     var sub = t.uri || t.key || '';
@@ -1289,7 +1374,7 @@ try {
       sub = hostOf(t.upstream) + (sub ? ' · ' + sub : '');
     }
     var res = td(sub || '—');
-    res.title = [t.uri || t.key, t.upstream].filter(Boolean).join('\n') || '—';
+    popCell(res, popTitle, popPairs);
     tr.appendChild(res);
 
     var progress = t.finished_at
@@ -1301,7 +1386,6 @@ try {
     var st = el('td');
     st.appendChild(stateTag(t.state));
     tr.appendChild(st);
-    if (t.client || t.agent) tr.title = [t.client, t.agent].filter(Boolean).join(' · ');
     return tr;
   }
 
@@ -1368,24 +1452,41 @@ try {
   function renderPackages(d) {
     var list = packageList(d);
     var tbody = $('package-rows');
+    var wrap = tbody.closest('.table-wrap');
+    var keepTop = wrap.scrollTop;
     tbody.textContent = '';
     $('package-count').textContent = list.length ? '(' + list.length + ')' : '';
-    $('package-info').textContent = '按最近访问排序 · ' + (state.channel || '全部挂载点');
+    $('package-info').textContent = '按最近访问排序 · ' + (state.channel || '全部挂载点') + catalogNote(d);
     if (!list.length) {
       emptyRow(tbody, 3, '暂无缓存包');
+      wrap.scrollTop = keepTop;
       return;
     }
     list.forEach(function (p) {
       var tr = el('tr');
+      var pairs = [['包名版本', p.label], ['挂载点', p.mount], ['命中', String(p.hits)],
+        ['最近访问', fmtFullTime(p.last)]];
       var name = el('td', 'pkg-name', p.label);
-      name.title = p.label;
+      popCell(name, p.label, pairs);
       tr.appendChild(name);
       var mount = el('td', 'pkg-mount', p.mount);
-      mount.title = p.mount;
+      popCell(mount, p.label, pairs);
       tr.appendChild(mount);
       tr.appendChild(td(p.hits, 'num'));
       tbody.appendChild(tr);
     });
+    // 每 15 秒整表重建：不还原滚动位置的话，看到第 50 行的人下一秒就被弹回顶部。
+    wrap.scrollTop = keepTop;
+  }
+
+  // catalogNote 说明清单是否被后端截断：对象计数是全量口径，列表只给最近 1000 条。
+  function catalogNote(d) {
+    var total = 0, shown = 0;
+    (d.mounts || []).forEach(function (m) {
+      total += Number(m.object_count) || 0;
+      shown += (m.objects || []).length;
+    });
+    return shown < total ? ' · 列表截断至最近 ' + shown + '/' + total + ' 个对象' : '';
   }
 
   async function loadPackages(force) {

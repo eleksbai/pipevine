@@ -5,7 +5,7 @@ import (
 	"sync/atomic"
 )
 
-// Recorder 包一层 ResponseWriter，记录状态码与已发送字节数，供访问日志与监控页使用。
+// Recorder 包一层 ResponseWriter，记录状态码、已发送字节数与写失败，供访问日志与监控页使用。
 // 它把 Header/WriteHeader/Write/Flush 透传给底层，并实现 Unwrap，
 // 使 http.ResponseController（见 Flush）仍能拿到原始 writer。
 //
@@ -15,6 +15,7 @@ type Recorder struct {
 	http.ResponseWriter
 	status atomic.Int32
 	bytes  atomic.Int64
+	broken atomic.Bool
 }
 
 // NewRecorder 包装 w；默认状态码 200（处理器可能不显式调用 WriteHeader）。
@@ -32,6 +33,9 @@ func (r *Recorder) WriteHeader(code int) {
 func (r *Recorder) Write(p []byte) (int, error) {
 	n, err := r.ResponseWriter.Write(p)
 	r.bytes.Add(int64(n))
+	if err != nil {
+		r.broken.Store(true)
+	}
 	return n, err
 }
 
@@ -50,3 +54,7 @@ func (r *Recorder) Status() int { return int(r.status.Load()) }
 
 // Bytes 返回已写给客户端的正文字节数；可并发读取。
 func (r *Recorder) Bytes() int64 { return r.bytes.Load() }
+
+// Broken 返回是否出现过写失败：客户端断开时底层 Write 会报错，而请求 ctx 此刻
+// 可能还没被取消（End 在 handler 的 defer 里跑，早于 net/http 取消 ctx）。
+func (r *Recorder) Broken() bool { return r.broken.Load() }

@@ -122,7 +122,7 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string,
 		}
 	}
 
-	a.Upstream(h.upstreamHint())
+	a.Revalidate(h.upstreamHint())
 	d, err := h.dl.Fetch(r.Context(), h.alias, fetch.Request{
 		Key:     key,
 		Mutable: true,
@@ -131,6 +131,7 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string,
 		Agent:   a.Agent(),
 		URI:     a.RequestURI(),
 		Label:   Label(rel),
+		OnJoin:  a.Waiting,
 		Source: func(ctx context.Context) (*http.Response, string, error) {
 			res, ferr := h.pool.Do(ctx, http.MethodGet, hdr, Label(rel), func(base *url.URL) (string, error) {
 				return upstream.Join(base, rel), nil
@@ -168,6 +169,7 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string,
 			h.log.Warn("index fetch failed, serving stale copy", "mount", h.mount.ID, "path", rel, "err", err)
 			a.Fail(err)
 			a.SetSource(meta.Upstream)
+			a.Stale()
 			w.Header().Set("X-Pipevine-Cache", "stale")
 			h.streamRewritten(w, f, h.mountBase(meta.Upstream), rel, nil)
 			return
@@ -413,6 +415,7 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, key string, 
 		Agent:  a.Agent(),
 		URI:    a.RequestURI(),
 		Label:  Label(key),
+		OnJoin: a.Waiting,
 		Source: func(ctx context.Context) (*http.Response, string, error) {
 			resp, gerr := h.pool.GetURL(ctx, http.MethodGet, upURL, nil)
 			if gerr != nil {
@@ -443,6 +446,7 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, key string, 
 	}
 	if err := d.CopyTo(w, func() { httpx.Flush(w) }); err != nil {
 		h.log.Warn("file stream interrupted", "mount", h.mount.ID, "key", key, "err", err)
+		a.Fail(err)
 	}
 	a.UpstreamBytes(d.Meta().Size)
 }
