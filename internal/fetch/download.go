@@ -29,7 +29,7 @@ type StatusError struct {
 	Code int
 }
 
-func (e *StatusError) Error() string { return fmt.Sprintf("上游返回 %d", e.Code) }
+func (e *StatusError) Error() string { return fmt.Sprintf("upstream returned %d", e.Code) }
 
 // Request 描述一次取数请求。
 type Request struct {
@@ -219,7 +219,7 @@ func (d *Download) run(mapKey string, src Source) {
 
 	if err == nil {
 		if cerr := d.alias.Commit(d.key, d.tmpPath, d.meta); cerr != nil {
-			err = fmt.Errorf("落盘失败: %w", cerr)
+			err = fmt.Errorf("local write failed: %w", cerr)
 		}
 	} else {
 		os.Remove(d.tmpPath)

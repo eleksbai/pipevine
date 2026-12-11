@@ -68,7 +68,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet, http.MethodHead:
 	default:
 		w.Header().Set("Allow", "GET, HEAD")
-		httpx.Error(w, http.StatusMethodNotAllowed, "只支持 GET / HEAD")
+		httpx.Error(w, http.StatusMethodNotAllowed, "GET / HEAD only")
 		return
 	}
 
@@ -90,7 +90,7 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string,
 
 	f, meta, err := h.alias.Open(key)
 	if err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "读取缓存失败: %v", err)
+		httpx.Error(w, http.StatusInternalServerError, "cache read failed: %v", err)
 		return
 	}
 	if f != nil {
@@ -158,10 +158,10 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string,
 			}
 			a.UpstreamResponse(se.Code)
 			if se.Code == http.StatusNotFound || se.Code == http.StatusGone {
-				httpx.Error(w, se.Code, "上游没有该索引页: %s", rel)
+				httpx.Error(w, se.Code, "upstream has no such index page: %s", rel)
 				return
 			}
-			httpx.Error(w, http.StatusBadGateway, "上游返回 %d: %s", se.Code, rel)
+			httpx.Error(w, http.StatusBadGateway, "upstream returned %d: %s", se.Code, rel)
 			return
 		}
 		if f != nil {
@@ -175,7 +175,7 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string,
 			return
 		}
 		a.Fail(err)
-		httpx.Error(w, http.StatusBadGateway, "回源失败: %v", err)
+		httpx.Error(w, http.StatusBadGateway, "upstream request failed: %v", err)
 		return
 	}
 	defer d.Release()
@@ -236,7 +236,7 @@ func (h *Handler) proxyHead(w http.ResponseWriter, r *http.Request, rel string, 
 	})
 	if err != nil {
 		a.Fail(err)
-		httpx.Error(w, http.StatusBadGateway, "回源失败: %v", err)
+		httpx.Error(w, http.StatusBadGateway, "upstream request failed: %v", err)
 		return
 	}
 	resp := res.Resp
@@ -254,7 +254,7 @@ func (h *Handler) proxyHead(w http.ResponseWriter, r *http.Request, rel string, 
 func (h *Handler) streamRewritten(w http.ResponseWriter, src io.Reader, base *url.URL, rel string, entries map[string]string) {
 	doc, err := indexURL(base, rel)
 	if err != nil {
-		http.Error(w, "索引页地址无效", http.StatusBadGateway)
+		http.Error(w, "invalid index page URL", http.StatusBadGateway)
 		return
 	}
 	basePath := base.EscapedPath()
@@ -373,12 +373,12 @@ func (h *Handler) mapHref(raw string, doc *url.URL, basePath string) (newHref, u
 func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, key string, a *httpx.Access) {
 	a.Key(key)
 	if err := cache.ValidKey(key); err != nil {
-		httpx.Error(w, http.StatusBadRequest, "非法路径: %v", err)
+		httpx.Error(w, http.StatusBadRequest, "illegal path: %v", err)
 		return
 	}
 
 	if f, meta, err := h.alias.Open(key); err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "读取缓存失败: %v", err)
+		httpx.Error(w, http.StatusInternalServerError, "cache read failed: %v", err)
 		return
 	} else if f != nil {
 		defer f.Close()
@@ -398,7 +398,7 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, key string, 
 	}
 	if !ok {
 		// 设计 3.3：未登记的文件名直接 404，不信任客户端拼接的 URL。
-		httpx.Error(w, http.StatusNotFound, "文件未出现在任何索引页中: %s", key)
+		httpx.Error(w, http.StatusNotFound, "file not listed by any index page: %s", key)
 		return
 	}
 
@@ -428,11 +428,11 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, key string, 
 		var se *fetch.StatusError
 		if errors.As(err, &se) {
 			a.UpstreamResponse(se.Code)
-			httpx.Error(w, se.Code, "上游返回 %d: %s", se.Code, key)
+			httpx.Error(w, se.Code, "upstream returned %d: %s", se.Code, key)
 			return
 		}
 		a.Fail(err)
-		httpx.Error(w, http.StatusBadGateway, "回源失败: %v", err)
+		httpx.Error(w, http.StatusBadGateway, "upstream request failed: %v", err)
 		return
 	}
 	defer d.Release()
@@ -473,7 +473,7 @@ func (h *Handler) proxyHeadURL(w http.ResponseWriter, r *http.Request, raw strin
 	resp, err := h.pool.GetURL(r.Context(), http.MethodHead, raw, nil)
 	if err != nil {
 		a.Fail(err)
-		httpx.Error(w, http.StatusBadGateway, "回源失败: %v", err)
+		httpx.Error(w, http.StatusBadGateway, "upstream request failed: %v", err)
 		return
 	}
 	defer resp.Body.Close()

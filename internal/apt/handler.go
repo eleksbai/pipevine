@@ -57,17 +57,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet, http.MethodHead:
 	default:
 		w.Header().Set("Allow", "GET, HEAD")
-		httpx.Error(w, http.StatusMethodNotAllowed, "只支持 GET / HEAD")
+		httpx.Error(w, http.StatusMethodNotAllowed, "GET / HEAD only")
 		return
 	}
 
 	rel := strings.TrimPrefix(r.URL.EscapedPath(), h.mount.Path)
 	if rel == "" {
-		httpx.Error(w, http.StatusNotFound, "挂载点根目录不提供索引: %s", h.mount.Path)
+		httpx.Error(w, http.StatusNotFound, "mount root serves no index: %s", h.mount.Path)
 		return
 	}
 	if err := cache.ValidKey(rel); err != nil {
-		httpx.Error(w, http.StatusBadRequest, "非法路径: %v", err)
+		httpx.Error(w, http.StatusBadRequest, "illegal path: %v", err)
 		return
 	}
 	a.Key(rel)
@@ -76,7 +76,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	f, meta, err := h.alias.Open(rel)
 	if err != nil {
-		httpx.Error(w, http.StatusInternalServerError, "读取缓存失败: %v", err)
+		httpx.Error(w, http.StatusInternalServerError, "cache read failed: %v", err)
 		return
 	}
 	if f != nil {
@@ -145,7 +145,7 @@ func (h *Handler) revalidate(w http.ResponseWriter, r *http.Request, rel string,
 				f.Close()
 				h.alias.Delete(rel)
 				a.UpstreamResponse(se.Code)
-				httpx.Error(w, se.Code, "上游已不存在: %s", rel)
+				httpx.Error(w, se.Code, "gone upstream: %s", rel)
 				return
 			}
 			a.UpstreamResponse(se.Code)
@@ -207,11 +207,11 @@ func (h *Handler) miss(w http.ResponseWriter, r *http.Request, rel string, mutab
 		var se *fetch.StatusError
 		if errors.As(err, &se) {
 			a.UpstreamResponse(se.Code)
-			httpx.Error(w, se.Code, "上游返回 %d: %s", se.Code, rel)
+			httpx.Error(w, se.Code, "upstream returned %d: %s", se.Code, rel)
 			return
 		}
 		a.Fail(err)
-		httpx.Error(w, http.StatusBadGateway, "回源失败: %v", err)
+		httpx.Error(w, http.StatusBadGateway, "upstream request failed: %v", err)
 		return
 	}
 	defer d.Release()
@@ -287,7 +287,7 @@ func (h *Handler) passthrough(w http.ResponseWriter, r *http.Request, rel string
 	})
 	if err != nil {
 		a.Fail(err)
-		httpx.Error(w, http.StatusBadGateway, "回源失败: %v", err)
+		httpx.Error(w, http.StatusBadGateway, "upstream request failed: %v", err)
 		return
 	}
 	resp := res.Resp

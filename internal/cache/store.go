@@ -69,7 +69,7 @@ func Open(root string, log *slog.Logger) (*Store, error) {
 		return nil, err
 	}
 	if err := os.MkdirAll(abs, 0o755); err != nil {
-		return nil, fmt.Errorf("创建缓存目录 %s: %w", abs, err)
+		return nil, fmt.Errorf("create cache dir %s: %w", abs, err)
 	}
 	s := &Store{root: abs, log: log, alias: map[string]*Alias{}}
 	s.purgeTemp(abs)
@@ -118,7 +118,7 @@ func (s *Store) Alias(proto, id string, quota int64) (*Alias, error) {
 	dir := filepath.Join(s.root, proto, id)
 	for _, sub := range []string{"", "_tmp"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
-			return nil, fmt.Errorf("创建缓存目录 %s: %w", dir, err)
+			return nil, fmt.Errorf("create cache dir %s: %w", dir, err)
 		}
 	}
 	a := &Alias{
@@ -127,7 +127,7 @@ func (s *Store) Alias(proto, id string, quota int64) (*Alias, error) {
 	}
 	used, err := a.buildIndex()
 	if err != nil {
-		return nil, fmt.Errorf("扫描缓存目录 %s: %w", dir, err)
+		return nil, fmt.Errorf("cache dir scan failed %s: %w", dir, err)
 	}
 	a.used = used
 	s.alias[key] = a
@@ -272,21 +272,21 @@ func (a *Alias) buildIndex() (int64, error) {
 // ValidKey 校验缓存键：必须是挂载点内的相对路径。
 func ValidKey(key string) error {
 	if key == "" {
-		return errors.New("空缓存键")
+		return errors.New("empty cache key")
 	}
 	if strings.HasPrefix(key, "/") {
-		return fmt.Errorf("缓存键 %q 不能以 / 开头", key)
+		return fmt.Errorf("cache key %q must not start with /", key)
 	}
 	if strings.Contains(key, `\`) {
-		return fmt.Errorf("缓存键 %q 含非法字符", key)
+		return fmt.Errorf("cache key %q contains an illegal character", key)
 	}
 	for _, seg := range strings.Split(key, "/") {
 		if seg == "" || seg == "." || seg == ".." {
-			return fmt.Errorf("缓存键 %q 含非法路径段", key)
+			return fmt.Errorf("cache key %q contains an illegal path segment", key)
 		}
 	}
 	if strings.HasPrefix(key, "_tmp/") || strings.HasPrefix(key, "_tmp") {
-		return fmt.Errorf("缓存键 %q 使用了保留前缀", key)
+		return fmt.Errorf("cache key %q uses a reserved prefix", key)
 	}
 	return nil
 }

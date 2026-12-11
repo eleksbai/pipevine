@@ -127,7 +127,7 @@ type FetchResult struct {
 // 返回的 *http.Response 的 Body 由调用方关闭。
 func (p *Pool) Do(ctx context.Context, method string, header http.Header, label string, build func(base *url.URL) (string, error)) (*FetchResult, error) {
 	if len(p.targets) == 0 {
-		return nil, errors.New("未配置上游")
+		return nil, errors.New("no upstream configured")
 	}
 
 	now := time.Now()
@@ -190,7 +190,7 @@ func (p *Pool) Do(ctx context.Context, method string, header http.Header, label 
 			// 并把这份答复留到最后——全都不存在时交给上层回 404 而不是 502。
 			dropMiss()
 			lastMiss = &FetchResult{Resp: resp, Upstream: t.base.String()}
-			lastErr = fmt.Errorf("%s: 返回 %d", t.base.Host, resp.StatusCode)
+			lastErr = fmt.Errorf("%s: returned %d", t.base.Host, resp.StatusCode)
 			p.warnFallback(label, t.base, fmt.Sprintf("no data (%d)", resp.StatusCode), next)
 			return nil, false
 		}
@@ -200,8 +200,8 @@ func (p *Pool) Do(ctx context.Context, method string, header http.Header, label 
 			// 必须把失败响应读完并关闭，否则连接无法复用。
 			io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
-			t.fail(now, p.opts.Cooldown, fmt.Errorf("上游返回 %d", resp.StatusCode))
-			lastErr = fmt.Errorf("%s: 返回 %d", t.base.Host, resp.StatusCode)
+			t.fail(now, p.opts.Cooldown, fmt.Errorf("upstream returned %d", resp.StatusCode))
+			lastErr = fmt.Errorf("%s: returned %d", t.base.Host, resp.StatusCode)
 			p.warnFallback(label, t.base, fmt.Sprintf("failed (%d)", resp.StatusCode), next)
 			return nil, false
 		}
@@ -268,7 +268,7 @@ func (p *Pool) Do(ctx context.Context, method string, header http.Header, label 
 	}
 
 	if lastErr == nil {
-		lastErr = errors.New("所有上游均不可用")
+		lastErr = errors.New("all upstreams unavailable")
 	}
 	return nil, lastErr
 }
