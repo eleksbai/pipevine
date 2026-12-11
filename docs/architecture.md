@@ -6,12 +6,12 @@
 
 ## 1. 形态：一个 Go 进程、一个静态二进制、一个容器
 
-- Go 1.25，标准库 + `yaml.v3`，无其它依赖
-- 数据面、只读监控后台、配置热重载都在同一进程、同一端口（默认 `:6181`）
-- 构建：`CGO_ENABLED=0` 静态编译，单阶段 `alpine:3.24` 只放二进制与两份配置，镜像内不含 go 工具链
+- Go 1.25，**只用标准库，零第三方依赖**
+- 数据面、只读监控后台、路由热重载都在同一进程、同一端口（默认 `:6181`）
+- 构建：`CGO_ENABLED=0` 静态编译，单阶段 `alpine:3.24` 只放二进制与一份默认 `routes.json`（运行参数写在镜像的 `ENV` 里），镜像内不含 go 工具链
 - 运行时只需要一个数据卷（缓存目录）
 
-因此：部署 = 一个镜像 + 一个卷；升级 = 换镜像后重启，或 `kill -HUP` 只重载路由。没有 sidecar、没有外部服务、没有迁移脚本。
+因此：部署 = 一个镜像 + 一个卷；改路由 = 直接编辑 `routes.json`（进程按周期重读并校验生效，最长等两个周期），要立刻生效就 `kill -HUP` / `POST /admin/routes/reload`；改运行参数 = 换 `PIPEVINE_*` 环境变量后重启。没有 sidecar、没有外部服务、没有迁移脚本。
 
 ## 2. 持久化：只有文件系统，没有数据库
 
@@ -103,8 +103,8 @@ client → server（路由）→ pip/apt（协议语义）
 
 ## 8. 关键事实（改代码前先对一遍）
 
-- `routes.json`（仓库根）是「客户端路径前缀 ↔ 上游源站」的**唯一**来源；`config.yaml` 只放运行参数。
+- `routes.json`（仓库根）是「客户端路径前缀 ↔ 上游源站」的**唯一**来源；运行参数只来自 `PIPEVINE_*` 环境变量（同名 flag 一次性覆盖），**没有配置文件**。
 - 路由查找顺序：`-routes` > `PIPEVINE_ROUTES` > `./routes.json`。
 - 上游 `url` 是 baseUrl：pip 写到上游索引根（`https://pypi.org/simple/`），apt 写仓库根。
 - 缓存布局 `<cache_dir>/<协议>/<mount 去协议首段>/`，改 `mount` 或上游 `name` 等于换目录。
-- 热重载入口是 `Server.ReloadRoutes()`，触发点 `SIGHUP` 与 `POST /admin/routes/reload`；不做文件系统监听。
+- 热重载由**内容轮询**完成：每 `RoutesPoll`（1s）按路径重读 `routes.json`，连续两轮内容一致才认为写完（挡住 truncate→写入 的中间态），然后校验、原子换表。不做文件监听——watch 会随目录替换静默失效、在 NFS 与单文件 bind mount 上收不到事件。`SIGHUP` 与 `POST /admin/routes/reload` 是人工立即触发，三条路径汇进同一个 `Server.reload()`。校验失败保留旧表、返回原因，并把最后一次生效那份的原始字节吐成固定名 `routes.inuse.json`。运行参数启动即冻结，改它们要重启。

@@ -2,7 +2,7 @@
 
 `routes.json`、客户端 URL 与磁盘路径三者的关系速览。侧重配置、URL 与目录布局，设计来源见 [routing.md](routing.md) 与 [cache.md](cache.md)。
 
-> 状态：本文描述的是**设计稿**。当前代码仍是「挂载点内镜像上游路径」的旧布局，`routes.json` 与 `包名@版本/上游` 均未落地。apt 不参与新布局，继续镜像。
+> 状态：本文描述的是**设计稿**。映射已经落在可整份读写的 `routes.json`，但当前代码的磁盘仍是「挂载点内镜像上游路径」的旧布局，`包名@版本/上游` 目录未落地。apt 不参与新布局，继续镜像。
 
 ## 1. 四个决定路径的对象
 
@@ -17,11 +17,11 @@
 
 PyPI 与 PyTorch 走同一套逻辑，差别只在配置写法与上游自身的路径形状：PyPI 的索引页根是 `simple/`，PyTorch 是 `whl/`，这一段写进 `upstreams[].url`，客户端 URL 和 `rel` 都不再重复它。
 
-## 2. 配置文件
+## 2. 路由文件
 
 查找顺序，前者覆盖后者：命令行 `-routes <path>` → 环境变量 `PIPEVINE_ROUTES` → 默认 `./routes.json`。相对路径按进程工作目录解析。
 
-`config.yaml` 只留运行参数（`listen`、`cache_dir`、缓存上限、超时、日志带宽），映射、索引页的更新策略与回源失败策略全部搬进 `routes.json`——因为它要被程序整份读、整份写，YAML 会丢注释和缩进。
+运行参数没有配置文件，全部来自 `PIPEVINE_*` 环境变量（`PIPEVINE_LISTEN`、`PIPEVINE_CACHE_DIR`、缓存上限、各超时、`PIPEVINE_LOG_LEVEL`、`PIPEVINE_BANDWIDTH`、`PIPEVINE_PROXY`），启动即冻结。映射、索引页的更新策略与回源失败策略全部写在 `routes.json`——因为它要被程序整份读、整份写、整份轮询重载，YAML 会丢注释和缩进。
 
 ```json
 {
@@ -55,9 +55,9 @@ PyPI 与 PyTorch 走同一套逻辑，差别只在配置写法与上游自身的
 - `upstreams[].url` 缺末尾 `/` 会自动补，填的是上游**索引页根**——`https://pypi.org/simple/`、`https://download.pytorch.org/whl/`，而不是 host 根。base 只到索引页根为止，剩下的路径段成为缓存目录的 rel 层（见第 5 节）；写深一层（如 `…/whl/cu130/`）客户端 URL 更短，但 rel 层就没了，一个挂载点只能服务一个 channel。文件回源用登记表里的绝对 URL，不受 base 影响。
 - `index_ttl` 可选，是索引页的重新验证窗口。不写就**照 HTTP 的做法跟随上游响应里的 `Cache-Control`**——实测 pypi 发 `max-age=600, public`，download.pytorch.org 发 `max-age=600, public, must-revalidate`，上游没发任何新鲜度头时兜底 `5m`。显式写 `"index_ttl": "60s"` 是覆盖它，代价见第 8 节：窗口比源站自声明的小，多出来的部分基本是 304 空转。它只管索引页，wheel 落盘后不再复检。
 - `stale_on_error` 可选，是**挂载点级**的回源失败策略（当前代码尚未按它分支，见第 8 节）。不写（默认 `false`）= 上游超时 / 连不上 / 回 5xx 时如实返回 502 告知客户端异常；写 `true` 才退化为本地过期副本并回 `X-Pipevine-Cache: stale`（第 8 节）。同一份文件里各挂载点取值互不影响：pytorch 这种大轮子、弱网下容易超时的挂载点可以开，pypi 保持默认。
-- `fallback_on_not_found` 默认 false（404 不切源站）；主上游是镜像站时打开它（`/pip/pypi/` 就开着）：镜像站回 404 不算源站故障，继续问下一个上游，所有上游都 404 才回 404。语义与 404 不冷却的细节见 [routing.md](routing.md) 4.2。`quota_bytes` 为 0 表示跟随全局上限在挂载点间均分；全局 `cache_total_bytes` 不写即不限制，不做任何淘汰。
+- `fallback_on_not_found` 默认 false（404 不切源站）；主上游是镜像站时打开它（`/pip/pypi/` 就开着）：镜像站回 404 不算源站故障，继续问下一个上游，所有上游都 404 才回 404。语义与 404 不冷却的细节见 [routing.md](routing.md) 4.2。`quota_bytes` 为 0 表示跟随全局上限在挂载点间均分；全局 `PIPEVINE_CACHE_TOTAL_BYTES` 不写即不限制，不做任何淘汰。
 
-校验是"全部错误一次报完"，带 JSON Pointer 定位，且**未知字段直接报错**，防止把 `upstream` 写成 `upstreams` 后静默失效。热加载只认 `SIGHUP` 或 `POST /admin/routes/reload`，不做文件监听——避免读到半份写坏的 JSON。
+校验是"全部错误一次报完"，带 JSON Pointer 定位；**未知键忽略**（WebUI 会夹带临时字段），把 `upstreams` 写成单数不会因"未知字段"报错，但缺失的 `upstreams` 本身就是一条 `mounts[i].upstreams` 错误。改完保存即生效（最长两个周期）：进程每 1 秒按路径重读一次，**连续两轮读到同一份内容**才认为写完并校验，所以没写完的中间态进不了校验；不做文件监听（watch 会随目录替换静默失效），也不用 `size`/`mtime` 门控（保留 mtime 的替换会永久漏检）。`SIGHUP` 与 `POST /admin/routes/reload` 保留为人工立即触发。校验不过保留旧表，并把当前生效那份吐成固定名 `routes.inuse.json`，详见 [routing.md](routing.md) 第 7 节。
 
 ## 3. 客户端 index-url
 
@@ -217,4 +217,4 @@ pip 只发两类请求。一类是索引页，以 `/` 结尾，列出某个包�
 
 ## 10. 与现状的差异
 
-现在的实现里没有 `routes.json`，`config.yaml` 的 `mounts` 直接用完整 URL 标识上游，缓存键是上游相对路径的镜像（`_index/<rel>index.html`、`packages/aa/bb/<hex>/…`、`_maps/<sha8>.json`），因此路径里没有包与版本维度，只能按文件名清理。新布局补的正是这三件事：上游有了稳定 `name`、映射搬进可整份读写的 JSON、磁盘以 rel 层 + 版本目录为管理单位。客户端填的 index-url 只少了 `simple/`、`whl/` 那一段（第 3 节）。
+现在的实现里映射已经在 `routes.json`（可整份读写、改完自动重载，见 routing.md），磁盘却还没跟上：缓存键仍是上游相对路径的镜像（`_index/<rel>index.html`、`packages/aa/bb/<hex>/…`、`_maps/<sha8>.json`），因此路径里没有包与版本维度，只能按文件名清理。新布局要补的三件事里，「上游在配置里有稳定 `name`」与「映射搬进可整份读写的 JSON」已经落地（`name` 目前只是配置里的身份，尚未成为目录层），剩下的就是磁盘以 rel 层 + 版本目录为管理单位。客户端填的 index-url 只少了 `simple/`、`whl/` 那一段（第 3 节）。

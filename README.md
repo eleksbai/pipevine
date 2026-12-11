@@ -18,7 +18,7 @@
 
 ```bash
 go build -o pipevine ./cmd/pipevine
-./pipevine -config config.yaml
+./pipevine          # 没有配置文件：运行参数取 PIPEVINE_* 环境变量，路由取 ./routes.json
 ```
 
 启动后访问 `http://127.0.0.1:6181/` 即只读监控首页（与 `/admin/` 同页，不跳转）；根路径还提供 `/llms.txt` 与 `/capabilities.txt`，可把根路径直接复制给 Agent。
@@ -26,16 +26,16 @@ go build -o pipevine ./cmd/pipevine
 干跑校验配置（不监听、不落盘）：
 
 ```bash
-./pipevine -config config.yaml -dump
+./pipevine -dump
 ```
 
-命令行参数：`-config`（默认 `config.yaml`）、`-routes`（默认空，依次取 `PIPEVINE_ROUTES` 与 `./routes.json`）、`-listen`、`-cache-dir`、`-log-level`（debug/info/warn/error）、`-dump`。
+命令行参数：`-listen`、`-cache-dir`、`-routes`、`-log-level`（debug/info/warn/error）都是对**同名环境变量的一次性覆盖**，优先级 flag > 环境变量 > 默认值；另有 `-dump`。没有 `-config`，也没有任何配置文件。
 
-环境变量：`PIPEVINE_ROUTES`（路由文件）、`PIPEVINE_BANDWIDTH`（下行带宽，默认 `200KB`）、`PIPEVINE_PROXY`（回源代理，如 `http://127.0.0.1:7897`，支持 `http://user:pass@host:port`；只接受 http / https，写错启动失败）。**不设 `PIPEVINE_PROXY` 即直连，不读 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`**：回源是否走代理只由这一个变量决定，环境里裸着的代理设置不会让回源悄悄绕路。
+环境变量是运行参数的唯一来源，启动即冻结，改了要重启：`PIPEVINE_LISTEN`（默认 `:6181`）、`PIPEVINE_CACHE_DIR`（默认 `./cache`）、`PIPEVINE_CACHE_TOTAL_BYTES`（默认 0 = 不限制、不做配额淘汰，`512MB` / `2GB` 这类带单位的写法）、`PIPEVINE_METADATA_TTL`（`5m`）、`PIPEVINE_FALLBACK_COOLDOWN`（`30s`）、`PIPEVINE_UPSTREAM_HEADER_TIMEOUT`（`30s`）、`PIPEVINE_UPSTREAM_IDLE_TIMEOUT`（`60s`）、`PIPEVINE_LOG_LEVEL`（`info`）、`PIPEVINE_ROUTES`（路由文件，依次被 `-routes` 覆盖，默认 `./routes.json`）、`PIPEVINE_BANDWIDTH`（下行带宽，默认 `200KB`，**必须带单位**）、`PIPEVINE_PROXY`（回源代理，如 `http://127.0.0.1:7897`，支持 `http://user:pass@host:port`；只接受 http / https，写错启动失败）。显式给了非法值一律启动失败并一次列完全部错误（按变量名定位），不会静默回落成默认值。**不设 `PIPEVINE_PROXY` 即直连，不读 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`**：回源是否走代理只由这一个变量决定，环境里裸着的代理设置不会让回源悄悄绕路。
 
 ## 启动脚本
 
-`./run.sh` 编译并前台启动，参数写死在脚本顶部（`LISTEN` / `CACHE_DIR` / `LOG_LEVEL` / 回源代理 `PROXY`）：
+`./run.sh` 编译并前台启动，参数写死在脚本顶部（`PIPEVINE_LISTEN` / `PIPEVINE_CACHE_DIR` / `PIPEVINE_ROUTES` / `PIPEVINE_LOG_LEVEL` / 回源代理 `PROXY`）：
 
 ```bash
 ./run.sh        # 默认：先编译，再前台启动（最新代码）
@@ -43,11 +43,11 @@ go build -o pipevine ./cmd/pipevine
 ./run.sh run    # 只启动，不编译
 ```
 
-脚本会把顶部的 `PROXY`（当前 `http://192.168.1.47:7897`）导出成 `PIPEVINE_PROXY`；置成 `PROXY=""` 则直连。启动前会打印代理与一行完整命令，照着这行就能手工复现：
+脚本会把顶部的 `PROXY`（当前 `http://192.168.1.47:7897`）导出成 `PIPEVINE_PROXY`；置成 `PROXY=""` 则直连。启动前会打印代理与生效的那组环境变量，照着它们导出同样的 `PIPEVINE_*` 就能手工复现：
 
 ```text
 [pipevine] 回源代理 http://192.168.1.47:7897
-+ ./pipevine -config ./config.yaml -listen :6181 -cache-dir ./cache -log-level info
++ ./pipevine  (listen :6181, cache ./cache, routes ./routes.json, log info)
 ```
 
 前台运行，Ctrl-C 退出（服务端会做优雅关闭）；脚本会先切到仓库根，所以 `./cache` 等相对路径总落在仓库内。
@@ -58,10 +58,10 @@ go build -o pipevine ./cmd/pipevine
 
 ```bash
 ./build.sh                      # 编译 + 打 pipevine:当天日期 与 pipevine:latest
+mkdir -p conf && cp routes.json conf/routes.json   # 先备好：目录不存在时 Docker 只会建一个空目录，进程会因缺 routes.json 退出
 docker run -d --name pipevine -p 6181:6181 \
-  -v "$PWD/config.yaml:/app/config.yaml:ro" \
-  -v "$PWD/routes.json:/app/routes.json:ro" \
-  -v pipevine-cache:/app/cache \
+  -v "$PWD/conf:/etc/pipevine:ro" -e PIPEVINE_ROUTES=/etc/pipevine/routes.json \
+  -v pipevine-cache:/data/cache \
   --restart unless-stopped \
   --log-opt max-size=20m --log-opt max-file=3 \
   pipevine:latest
@@ -76,15 +76,15 @@ docker build -t pipevine:latest .
 
 - `./build.sh` 默认打两个 tag：`pipevine:当天日期`（如 `pipevine:2026.12.08`）与 `pipevine:latest`；传参 `./build.sh <tag>` 就打指定 tag + `pipevine:latest`。它先调 `./run.sh build` 再 `docker build`。
 
-- 先有 `./pipevine`：`docker build` 只是把它和两份配置打进 alpine，忘了编译会 COPY 失败。
+- 先有 `./pipevine`：`docker build` 只是把它和一份默认 `routes.json` 打进 alpine，忘了编译会 COPY 失败。
 - 必须静态链接：`./run.sh build` 已带 `CGO_ENABLED=0`；手工 `go build` 时别漏，否则编出动态链接 glibc 的版本，进 alpine 会报 `no such file or directory`。
 - 给 arm64 机器打包就 `GOARCH=arm64` 编译，不需要 buildx。
-- 镜像里带一份 `config.yaml` 与 `routes.json` 作默认值，`-v` 挂载即覆盖（不挂载也能用镜像内那两份）。注意镜像内路由是构建时的快照：改上游要么重新编译（`docker build` 前后会换掉二进制层）再 build，要么用挂载的文件 —— 改完 `docker kill -s HUP pipevine`（或 `curl -X POST http://127.0.0.1:6181/admin/routes/reload`）热重载。
-- `cache_dir` 是相对路径（`./cache`），容器内即 `/app/cache`，正好对应缓存卷；若在挂载的配置里改成绝对路径，卷要改挂到那个路径。
+- 镜像里只带一份 `routes.json` 作默认路由，运行参数写死在镜像的 `ENV`（`PIPEVINE_LISTEN` / `PIPEVINE_CACHE_DIR` / `PIPEVINE_ROUTES` / `PIPEVINE_LOG_LEVEL`），没有配置文件，不挂载也能直接用。改上游要么重新 build，要么把文件挂进来——**挂目录，不要挂单个文件**：bind mount 钉的是挂载那一刻的 inode，而编辑器、`sed -i`、`git checkout`、ansible 都是写临时文件再 `rename` 覆盖，之后容器里那个路径仍然是旧 inode 的旧内容，`stat` 正常、读得出数据、mtime 停住，看不出任何异常。这时 `docker kill -s HUP` 与 `POST /admin/routes/reload` 也救不了——它们只是把那份旧内容重读一遍。挂目录时 rename 落在被钉住的目录 inode 里，容器立刻可见。
+- 缓存目录由镜像内 `PIPEVINE_CACHE_DIR=/data/cache` 给出（绝对路径），正好对应缓存卷；换目录用 `-e PIPEVINE_CACHE_DIR=...`，卷要同步挂到那个路径。
 - 容器内以 root 运行，bind mount 宿主机目录不需要 chown。
-- 换配置文件：`docker run ... pipevine:latest -config /data/config.yaml` 覆盖 CMD；只换路由文件用 `-e PIPEVINE_ROUTES=/data/routes.json`；回源要走宿主机代理时用 `-e PIPEVINE_PROXY=http://host.docker.internal:7897`（Linux 下把 `host.docker.internal` 换成宿主机网桥地址，或加 `--network host`）。
+- 换运行参数一律 `-e PIPEVINE_*`（改这些值要重启容器）；换路由文件用 `-e PIPEVINE_ROUTES=/data/routes.json` 配合 `-v`；同名 flag 仍可作为一次性覆盖追加在镜像名之后（`ENTRYPOINT` 无 `CMD`，如 `pipevine:latest -listen :6181`）。回源要走宿主机代理时用 `-e PIPEVINE_PROXY=http://host.docker.internal:7897`（Linux 下把 `host.docker.internal` 换成宿主机网桥地址，或加 `--network host`）。
 - 日志走 stdout（json-file 限 20MB × 3），`docker logs -f pipevine` 查看；管道/文件输出不带颜色，只有 `docker run -it` 直连终端时 WARN 黄 / ERROR 红。
-- 镜像内定义 HEALTHCHECK（wget 打 `127.0.0.1:6181/` 监控页，30s 一次），`docker ps` 能看到 healthy；改了 `listen` 端口要同步改它。
+- 镜像内定义 HEALTHCHECK（wget 打 `127.0.0.1:6181/` 监控页，30s 一次），`docker ps` 能看到 healthy；改了 `PIPEVINE_LISTEN` 端口要同步改它。
 - 镜像只装 `ca-certificates`，没有 tzdata：容器内日志时间戳是 UTC，要北京时间就自己加 `TZ` 并装 `tzdata`。
 - 基础镜像写死在 Dockerfile 里（单阶段 `alpine:3.24`，容器里不含 go 工具链），不提供 `--build-arg`；拉不到 docker.io 时先从 mirror 拉再 `docker tag <mirror>/library/alpine:3.24 alpine:3.24`，或直接改那行 `FROM` 的前缀。
 
@@ -118,14 +118,14 @@ deb http://127.0.0.1:6181/apt/nvidia-cuda-2404/ /
 
 示例统一写 `127.0.0.1`（本机访问）；其它机器接入时换成本机在局域网里的地址，如 `192.168.1.10:6181`。`--index-url` 必须带端口，`--trusted-host` 只写主机名（`127.0.0.1`）：pip 对不带端口的条目匹配该主机的任意端口，改 `listen` 端口后客户端命令不用跟着改。
 
-挂载点与上游的对应关系全部写在仓库根的 [`routes.json`](routes.json)，代码不内置任何上游地址；`config.yaml` 只留运行参数，代码不读 yaml 里的 `mounts`（旧段直接删，见 AGENTS.md）。每个挂载点可配有序多上游（主 + 备），连接失败 / 超时 / 5xx / 429 自动切下一个并进入冷却窗口；`/pip/pypi/` 额外开了 `fallback_on_not_found`：清华镜像还没同步到新包时回 404，服务端继续问官方源，不会当成「包不存在」，且 404 不冷却镜像站；所有上游都 404 才回 404。字段契约见 [docs/routing.md](docs/routing.md)。回源要穿墙时设 `PIPEVINE_PROXY`，所有挂载点共用同一个代理，不设即直连。
+挂载点与上游的对应关系全部写在仓库根的 [`routes.json`](routes.json)，代码不内置任何上游地址；运行参数只有 `PIPEVINE_*` 环境变量这一个来源，没有配置文件（见「快速开始」）。每个挂载点可配有序多上游（主 + 备），连接失败 / 超时 / 5xx / 429 自动切下一个并进入冷却窗口；`/pip/pypi/` 额外开了 `fallback_on_not_found`：清华镜像还没同步到新包时回 404，服务端继续问官方源，不会当成「包不存在」，且 404 不冷却镜像站；所有上游都 404 才回 404。字段契约见 [docs/routing.md](docs/routing.md)。回源要穿墙时设 `PIPEVINE_PROXY`，所有挂载点共用同一个代理，不设即直连。
 
-改完 `routes.json` 不必重启：`kill -HUP <pid>` 或 `curl -X POST http://127.0.0.1:6181/admin/routes/reload` 会重读并原子替换路由表；校验失败保留旧表并返回错误列表。
+改完 `routes.json` 不必重启：进程每 1 秒重读一次该路径，**连续两次读到同一份内容**才认为写完，然后校验并原子替换路由表——所以没写完的中间态既进不了校验、也不会被误判成配置错误，代价是生效延迟最长两个周期。不做文件监听：watch 描述符会随目录被替换而失效、在 NFS 与单文件 bind mount 上收不到事件，坏了还是静默的，而按路径重读到哪都是同一套行为。`kill -HUP <pid>` 与 `curl -X POST http://127.0.0.1:6181/admin/routes/reload` 是人工立即触发，三条路径走同一个 reload 入口。校验失败保留旧表继续服务，返回并记录错误列表，同时把**当前生效那份**的原始字节吐成进程工作目录下的 `routes.inuse.json`（固定名、覆盖写），供你对照自己改坏的文件。
 
 ## 形态与行为
 
-- 单二进制、单进程；Go 标准库 + `yaml.v3`，无其他依赖
-- 缓存按 `<cache-root>/<协议>/<别名>/` 分库，别名独立配额，超限按写入时间（mtime）淘汰；`cache_total_bytes` 不写（或 0）= 不限、不做淘汰，显式配了上限才启用（目标态：库目录改为 `<cache_dir>/<mount>/`，其下 rel 层 / `包名@版本` / 上游名，淘汰以版本目录为单位）
+- 单二进制、单进程；**只用 Go 标准库，零第三方依赖**
+- 缓存按 `<cache-root>/<协议>/<别名>/` 分库，别名独立配额，超限按写入时间（mtime）淘汰；`PIPEVINE_CACHE_TOTAL_BYTES` 不写（或 0）= 不限、不做淘汰，显式配了上限才启用（目标态：库目录改为 `<cache_dir>/<mount>/`，其下 rel 层 / `包名@版本` / 上游名，淘汰以版本目录为单位）
 - 弱网友好：请求到达即开始回源，边下载边发送，同时写临时文件，完成后原子 rename 入缓存
 - 同一对象并发请求单飞合并，共享同一条上游下载；慢读者各自按偏移读，不拖慢快读者
 - 客户端中途断开后，后台仍把对象下载完并入缓存（下次直接命中）
@@ -138,7 +138,7 @@ deb http://127.0.0.1:6181/apt/nvidia-cuda-2404/ /
 
 ```
 cmd/pipevine/        进程入口（参数解析、优雅退出、-dump）
-internal/config/     配置加载与校验（config.yaml 运行参数 + routes.json 路由）
+internal/config/     运行参数（PIPEVINE_*）与 routes.json 路由的加载、校验、内容轮询
 internal/cache/      磁盘缓存：原子写入、元数据、配额淘汰、内存清单
 internal/stats/      进程内活跃任务、最近访问环形缓冲与命中计数（监控页数据源）
 internal/admin/      只读监控页、overview/access/catalog API、llms.txt / capabilities.txt

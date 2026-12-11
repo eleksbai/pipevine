@@ -14,7 +14,7 @@
 | `GET /admin/api/catalog?mount=<挂载点>` | 指定挂载点的缓存对象清单（JSON）；不写 `mount` 返回全部。对象按最近访问降序，单挂载点最多 1000 条，计数为全量 |
 | `GET /llms.txt` | 面向 AI 的项目使用说明（按当前配置动态生成） |
 | `GET /capabilities.txt` | 机器可读能力清单（键值行） |
-| `POST /admin/routes/reload` | 重读 `routes.json`；校验失败保留旧表并返回 400 |
+| `POST /admin/routes/reload` | 手动重读 `routes.json`（日常改动由每 1 秒的内容检查自动生效，这条用来立即生效或拿错误列表）；校验失败保留旧表、返回 400，并把当前生效那份吐成 `routes.inuse.json` |
 
 - 只接受 `GET / HEAD`（reload 只接受 POST），其余方法返回 405。
 - 所有响应 `Cache-Control: no-store`。
@@ -22,7 +22,7 @@
 - 同端口意味着 Docker 不需要新增端口映射，也不需要独立进程；后台代码与数据面在同一个二进制里，但 handler 独立，后台故障不影响缓存主路径。
 - 长字段一律单行省略，不换行撑高行：最近任务与包列表的挂载点、包、资源列改为点击展开可复制浮层（见 3.2），挂载点表格的数值单元格与表头说明仍用 `title` 悬停提示。
 - 挂载点表格固定为协议、挂载点、占用/配额、包数、命中/未命中（单元格只放两个数，完整「命中 · 未命中 · 失败 · 断开」放悬停提示）、下发/回源、TTL、404 策略、旧副本回退（stale_on_error，尚未生效，表头悬停看说明）、上游与三个无标题操作列（前两个是带复制图标的「源站直连」「使用缓存」按钮，第三个是普通「使用说明」按钮）；运行数据每列一项、单元格只放数值；除上游外各列单行完整展示。上游单元格每个上游一行、超长截断，点击单元格在下方展示完整内容；点击「使用说明」向左上方展开说明面板，命令行单行展示、不折行；点击空白处或按 Esc 关闭。
-- 顶部概览卡固定为缓存占用、命中/未命中（命中率 = 命中 / (命中 + 未命中 + 失败)，第二行小字追加失败与断开计数，为 0 时不显示）、在途任务三张：挂载点数量与缓存根目录写在页面顶部说明行，下方挂载点表已给出每个挂载点的信息，不再重复成卡。
+- 顶部概览卡固定为缓存占用、命中/未命中（命中率 = 命中 / (命中 + 未命中 + 失败)，第二行小字追加失败与断开计数，为 0 时不显示）、在途任务三张：挂载点数量与缓存根目录写在页面顶部说明行，该行的「更新」与「缓存根」之后追加一段 `路由 <path> 生效 <time>`——说的是进程正在用的那份 `routes.json`（每 1 秒按路径重读一次，连续两轮内容一致才采纳）。最近一次重载被拒绝时整行转成警示色，悬停提示给全：拒绝原因全文（可能多行）、当前生效配置被吐成的 `routes.inuse.json` 路径、累计拒绝次数；没被拒绝时悬停显示生效内容的 sha256 与检查周期。下方挂载点表已给出每个挂载点的信息，不再重复成卡。
 
 ## 2. 数据来源
 
@@ -33,6 +33,7 @@
 | 客户端字节数 | `httpx.Recorder` 的原子计数器 | 监控页可并发读取，不阻塞 `Write` |
 | 上游字节数 | `fetch.Download` 已写入磁盘的字节数 | 不读响应体副本，不额外占内存 |
 | 挂载点用量 / 配额 | `cache.Alias.DirUsage()`（`du -sk`）/ `Quota()` | 扫描结果缓存 10 秒，包含所有文件与目录项 |
+| 路由生效状态 | `internal/server` 的 reload 状态（`routesStatus`，随热重载整体替换） | 生效时间、内容 sha256、最近一次拒绝的原因与落盘证据；纯内存，重启回到启动时那一份 |
 | 磁盘容量 / 可用空间 | `syscall.Statfs(缓存目录)` | 每次 overview 请求实时读取，不缓存；`free_bytes` 取非特权可用空间 |
 | 对象清单 | `cache.Alias` 的内存清单 | 启动时扫描一次目录，之后由写入 / 命中 / 删除 / 淘汰增量维护；监控请求不扫盘 |
 | 包列表 | `GET /admin/api/catalog` 的 `objects[]` | 按挂载点、包名、版本聚合缓存对象；pip 取 `file`，apt 取 `package`；命中数求和，最近访问取最大值；页面 15 秒刷新 |
@@ -98,7 +99,7 @@
 - `kind` 取值：`index`、`file`、`metadata`、`package`、`internal`。
 - 挂载点级只给计数，不再给按包聚合的列表：`object_count` 是清单条目数，`package_count` 是去重包名数（pip 取 `file`、apt 取 `package`，索引页与仓库元数据不算包），`total_bytes` 是对象表观大小之和。
 - 对象列表按 `last_access` 降序，单挂载点截断到 1000 条；三个计数在截断前算完，始终是全量口径。
-- 手工往缓存目录放文件不会立刻进清单（没有事件通知），要等它被访问一次；这是「不引入文件监听」的代价。
+- 手工往缓存目录放文件不会立刻进清单，要等它被访问一次；周期检查只读 `routes.json` 这一个路径，不扫缓存目录。
 
 ## 4. `/admin/api/overview`
 
@@ -119,6 +120,13 @@ curl -s http://127.0.0.1:6181/admin/api/overview
   "cache_dir": "/app/cache",
   "cache_total_bytes": 0,
   "bandwidth": 204800,
+  "routes": {
+    "path": "/app/routes.json",
+    "loaded_at": "2026-12-08T18:01:20+08:00",
+    "sha256": "9f2c1b…",
+    "poll_interval": "1s",
+    "mount_count": 5
+  },
   "disk": {
     "path": "/app/cache",
     "total_bytes": 1073741824000,
@@ -213,6 +221,7 @@ curl -s http://127.0.0.1:6181/admin/api/overview
 
 字段说明：
 
+- `routes`：当前生效的路由文件状态。`path` 是实际加载的路径（查找顺序 `-routes` > `PIPEVINE_ROUTES` > `./routes.json`），`loaded_at` 是这份内容生效的时刻（启动即有一次，之后每次热重载刷新），`sha256` 是生效内容的哈希（用来判断「跑的是哪一份」），`poll_interval` 是按路径重读内容的周期（连续两轮内容一致才算写完并送校验，见 [routing.md](routing.md) 第 7 节），`mount_count` 是当前路由表的挂载点数。最近一次被拒绝时另有三个字段：`last_error`（原因全文，可能多行）、`last_dump`（吐在进程工作目录的 `routes.inuse.json`，即当前生效那份的原始字节，固定名会被下一次拒绝覆盖）、`dumps`（累计拒绝次数）；成功生效新配置后、或磁盘内容退回当前生效那份后，`last_error` 会被清掉（`omitempty`，正常时根本不出现），`last_dump` 与 `dumps` 留着作历史证据。同一份坏内容只判一次、只落一份证据——否则每秒的检查都会重复拒绝一遍。
 - `disk`：缓存目录所在文件系统（`path` 即 `cache_dir`）的 `total_bytes`、`free_bytes`、`used_percent`（一位小数）与 `warning`（已用 > 90% 且可用 < 10 GiB）。
 - `mounts[].packages`：内存缓存清单里去重后的包名数，进程启动即有值（扫描目录建立），之后随写入、删除、淘汰增减；命中与最近访问的变化不影响它。
 - `mounts[].hits` / `misses` / `fails` / `aborts` / `bytes_served` / `upstream_bytes`：本次进程启动后的累计值，按请求的终态定格（口径见 3.2）。
@@ -321,7 +330,7 @@ curl -s 'http://127.0.0.1:6181/admin/api/catalog?mount=/pip/pypi/'
 - `/llms.txt`：Markdown，说明项目是什么、当前挂载点与客户端命令、缓存语义、监控接口、数据口径、给 AI 的使用规则与限制。
 - `/capabilities.txt`：键值行，包含 `service`、`repository`、`api_version`、`mount=...` 列表、`endpoint=...`、缓存头语义（`cache_state_header`，仍是判定四值）、过程态与终态词表（`task_states_process` / `task_states_terminal`）、计数口径（`counter_semantics`）、计数持久化方式与鉴权范围；适合程序解析。
 
-修改挂载点或配额后，两者随 `routes.json` 热重载自动变化，不需要改代码。
+修改挂载点或配额后，两者随 `routes.json` 的自动热重载一起变化（保存即生效，见 `routing.md` 第 7 节），不需要改代码，也不需要重启。
 
 ## 8. 实现位置
 
@@ -336,6 +345,8 @@ curl -s 'http://127.0.0.1:6181/admin/api/catalog?mount=/pip/pypi/'
 | `internal/fetch/download.go` | 上游下载任务登记、进度与状态 |
 | `internal/cache/store.go` | 启动扫描建立的内存缓存清单（`Index` / `StructRev` / `Touch`）、`du -sk` 用量、`_maps` 用量补账 |
 | `internal/server/server.go` | 根路径与 `/admin/*`、`/llms.txt`、`/capabilities.txt` 路由与 `admin.Source` 实现 |
+| `internal/server/routes.go`（新增） | 唯一的 reload 路径、生效内容与状态（页头的 `routes`、失败时的固定名 `routes.inuse.json`） |
+| `internal/config/poll.go`（新增） | `routes.json` 的内容轮询：`poll_interval` 与「连续两轮一致才校验」的来源 |
 
 ## 9. 明确不做
 

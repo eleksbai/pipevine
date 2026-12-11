@@ -212,7 +212,7 @@ pip install --index-url http://127.0.0.1:6181/pip/pytorch/cu130/ --trusted-host 
 
 ## 6. 淘汰
 
-- **默认关闭**：全局 `cache_total_bytes` 不写（=0）时每个挂载点的 quota 都是 0，`maybeTrim` 与周期 trimmer 都直接跳过，磁盘只增不减；显式配了上限（或挂载点 `quota_bytes`）才进入下面的流程。
+- **默认关闭**：全局环境变量 `PIPEVINE_CACHE_TOTAL_BYTES` 不设（=0）时每个挂载点的 quota 都是 0，`maybeTrim` 与周期 trimmer 都直接跳过，磁盘只增不减；显式配了上限（或挂载点 `quota_bytes`）才进入下面的流程。
 - 单位是 **rel 层下的版本目录**：整体 `RemoveAll(cu130/torch@2.9.0+cu130)`，不会出现「同版本 linux 轮子还在、aarch64 被删」的半套状态；要清掉整个 channel 直接删 rel 目录。
 - **元数据与数据同生共死**：`_meta.json` 就在被删目录里。但它**不能单独作为淘汰候选**：现有 `trimLocked` 只跳过 `.pvmeta` 与 `_tmp/`，`_meta.json` 会被当普通文件计入配额并参与 LRU，目录级淘汰必须把它排除在外——否则就是旧设计里「`_maps` 被淘汰、文件还在却 404」同一个病。
 - 最近访问时间用**版本目录的 mtime**：命中时 `chtimes` 目录（一次系统调用，不写盘）。因为版本目录只在文件落盘时创建、索引页刷新不碰它（4.3），mtime 天然只反映真实读写。

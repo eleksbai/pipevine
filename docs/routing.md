@@ -11,13 +11,13 @@
 
 ## 2. 为什么拆出单独文件
 
-| | `config.yaml`（保留） | `routes.json`（新增） |
+| | 运行参数（环境变量 `PIPEVINE_*`） | `routes.json` |
 |---|---|---|
-| 内容 | 运行参数：`listen`、`cache_dir`、缓存上限、各类超时、日志带宽（回源代理另走环境变量 `PIPEVINE_PROXY`） | 只放 `mounts`：路径、协议、源站列表、索引页 TTL、配额覆盖、回源失败策略（`stale_on_error`） |
-| 谁改 | 运维改环境时 | WebUI / 管理员改业务映射 |
-| 写回 | 人写，程序只读 | 程序也要写，必须可整份重写 |
+| 内容 | `PIPEVINE_LISTEN`、`PIPEVINE_CACHE_DIR`、`PIPEVINE_CACHE_TOTAL_BYTES`、各类超时、`PIPEVINE_BANDWIDTH`、`PIPEVINE_LOG_LEVEL`、回源代理 `PIPEVINE_PROXY` | 只放 `mounts`：路径、协议、源站列表、索引页 TTL、配额覆盖、回源失败策略（`stale_on_error`） |
+| 谁改 | 运维改环境时，改了要重启 | WebUI / 管理员改业务映射，改完自动生效 |
+| 写回 | 进程只读，启动即冻结 | 程序也要写，必须可整份重写 |
 
-YAML 不适合机器写回（注释、缩进、块标量会丢），所以把映射单独拆成 JSON；运行参数继续留在 YAML，WebUI 本期不提供这些入口。回源代理是进程级网络参数，按 `PIPEVINE_BANDWIDTH` 的做法走环境变量 `PIPEVINE_PROXY`（`http://[user:pass@]host:port`，只接受 http / https；不设即直连，不读 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；写错直接启动失败）。
+映射单独放一个 JSON 而不是塞进 YAML：YAML 不适合机器写回（注释、缩进、块标量会丢）。运行参数**没有任何配置文件**——全部来自环境变量（回源代理同按 `PIPEVINE_PROXY` 走环境变量，`http://[user:pass@]host:port`，只接受 http / https；不设即直连，不读 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；写错直接启动失败），WebUI 本期也不提供这些入口。
 
 ## 3. 文件位置
 
@@ -27,7 +27,7 @@ YAML 不适合机器写回（注释、缩进、块标量会丢），所以把映
 2. 环境变量 `PIPEVINE_ROUTES`
 3. 默认 `./routes.json`
 
-与 `config.yaml` 的相对路径解析规则一致：相对路径按进程工作目录解析。
+相对路径按进程工作目录解析。运行参数没有文件载体，只有 `PIPEVINE_*` 环境变量（见第 2 节）。
 
 ## 4. 文件结构
 
@@ -83,7 +83,7 @@ YAML 不适合机器写回（注释、缩进、块标量会丢），所以把映
 | `index_ttl` | string | 否 | 跟随上游 | `60s` / `5m` 写法，仅管该挂载点的**索引页**复验窗口；不写则按上游响应的 `Cache-Control` 判定新鲜度，上游没发头时兜底 `5m`（见 index-url-simple.md 第 8 节） |
 | `stale_on_error` | bool | 否 | `false` | 上游超时 / 连不上 / 回 5xx 时怎么办：`false` 如实返回 502 告知客户端异常，`true` 退化为本地过期副本并回 `X-Pipevine-Cache: stale`。**按挂载点取值**，不同挂载点可不同（pypi 不给旧数据、pytorch 给），见 index-url-simple.md 第 8 节。**当前代码尚未按此字段分支：上游失败时总是返回旧副本。** |
 | `fallback_on_not_found` | bool | 否 | `false` | 为 true 时 404/410 也算「这个上游没有」，继续问下一个源站，用于主上游是镜像站、新包还没同步过来的场景。404 是对象级答复：**不冷却源站**（否则一个未同步的包会把整个主上游踢出冷却窗口）；所有源站都 404 时仍回 404（客户端才能说「包不存在」），只要有一个源站回 5xx / 连不上就回 502（没问全不下结论）。定论 404 前还会补问正处于冷却窗口的源站（它可能只是刚抖了一下），补问仍失败则按 502 处理，绝不把「暂时问不到」误判成「不存在」。只作用于「base + rel」拼出来的请求（pip 索引页、apt 仓库元数据），已登记的文件仍按登记表里的绝对 URL 回源 |
-| `quota_bytes` | int | 否 | 0 | 0 表示跟随全局上限（`cache_total_bytes`，在挂载点间均分）；全局也不写表示不限制，此时该挂载点不做配额淘汰。只有显式写值才启用淘汰 |
+| `quota_bytes` | int | 否 | 0 | 0 表示跟随全局上限（`PIPEVINE_CACHE_TOTAL_BYTES`，在挂载点间均分）；全局也不写表示不限制，此时该挂载点不做配额淘汰。只有显式写值才启用淘汰 |
 
 ### 4.3 upstreams[]
 
@@ -113,11 +113,13 @@ YAML 不适合机器写回（注释、缩进、块标量会丢），所以把映
 **全部错误一次报完**，每条带 JSON Pointer 定位，WebUI 可直接映射到表单字段：
 
 ```
-routes.json: mounts[1].upstreams[0].url: 必须是 http(s) 地址
-routes.json: mounts[1].upstreams[1].name: 与 mounts[1].upstreams[0].name 重复
-routes.json: mounts[2].mount: 与 mounts[0].mount 重复
-routes.json: mounts[3].upstreams: 至少需要一个上游
+routes.json: mounts[0].upstreams[0].url: must be an http(s) URL, got "ftp://h/"
+routes.json: mounts[1].mount: duplicate mount, already used by mounts[0].mount
+routes.json: mounts[2].upstreams[1].name: duplicate name, already used by upstreams[0].name
+routes.json: mounts[3].upstreams: at least one upstream is required
 ```
+
+（报错文本按 AGENTS.md 走英文，原样进日志与响应体。）
 
 - 未知键**忽略**，不做 `DisallowUnknownFields` 严格校验：WebUI 会夹带临时字段，缺字段由默认值兜底。
 - `mounts` 为空、`mount` 重复、`upstreams` 为空、`upstreams[].name` 缺失或同挂载点内重复、URL 缺 host、`protocol` 不认识、`index_ttl` 无法解析，均为致命错误。
@@ -125,12 +127,18 @@ routes.json: mounts[3].upstreams: 至少需要一个上游
 
 ## 7. 热加载
 
-- 触发方式两种：`SIGHUP`，或 WebUI 保存后调用 `POST /admin/routes/reload`。
-- 流程：读取文件 → 全量校验 → 构造新快照 → **原子替换**内存中的路由表与各挂载点的上游池。
-- 在途请求继续用旧快照（原子指针，旧表引用归零后由 GC 回收），新请求走新快照。
-- 代码入口：`Server.ReloadRoutes()`；触发点为 `SIGHUP` 与 `POST /admin/routes/reload`（只收 POST，校验失败回 400）。
-- 校验失败：保留旧快照继续服务，日志打 warn，接口返回 400 并带上错误列表。
-- 不做文件系统自动监听：半写入的中间状态容易被读到，改为"写完再显式 reload"。
+`routes.json` 由进程自己按周期重读，日常改动不需要任何人再敲一次命令。
+
+- **触发方式三种，汇进同一个入口**：内容轮询（默认）、`SIGHUP`、`POST /admin/routes/reload`。三者都走 `Server.reload()`，串在同一把锁上，替换动作只有末尾那一次原子 `Store`。人工触发用来「立刻生效」和「拿完整错误列表」——`reload(nil)` 直接读盘，不经过稳定判据。
+- **为什么是轮询而不是文件监听**：`inotify` 的 watch 绑在 inode 上，目录被替换（`rm -rf` 重建、卷被换）就当场失效且不再报错；它在 NFS 上不投递事件，也跨不进单文件 bind mount（见 README 的 Docker 一节）。任何一种坏法都是**静默**的——进程健康、日志干净，热更新已经不工作了。按路径重读只依赖 `open`/`read`，换文件系统、换容器、换编辑器都是同一套行为。代价是生效延迟：最长两个周期（`RoutesPoll = 1s`，即最坏约 2s、平均约 1.5s）。
+- **稳定判据**：每轮读一次内容算 `sha256`；与正在生效那份相同就收工（多数周期只有一次 read），是新内容则等下一轮再读一次，**连续两轮一致才采纳**。truncate→写入 的中间态每次采样都不同，永远凑不出两轮一致，残缺那份因此进不了校验、也不会被误判成「配置写错了」。内容一直变（被脚本持续改写）时就一直不生效，此时用 `POST` 或 `SIGHUP` 能看到真实错误。
+- **不用 `size` / `mtime` 做门控**：只省两三次 syscall，却漏掉保留 mtime 的替换（`cp -p` / `rsync -t` / `tar -xp`，从备份拷回是运维常做的动作）——那时内容变了而 size 与 mtime 都没变，就永远读不到；NFS 的属性缓存还会反过来拖后检测。
+- **流程**：读取 → 全量校验 → 构造新快照 → 原子替换内存中的路由表与各挂载点的上游池。在途请求继续用旧快照（原子指针，旧表引用归零后由 GC 回收），新请求走新快照。
+- **内容没变不重建**：与最后一次生效的字节相同就直接返回，并清掉 `last_error`。重建是真打盘的（pip 注册表全量 `ReadDir`、每挂载点一份新 `Transport`），而轮询会一直读到同一份内容；清记录是因为「把文件改回 `routes.inuse.json`」正是最常见的修复动作，不清就永远挂着「仍在用旧表」的警示，而那份旧表恰恰就是磁盘上这一份。
+- **代码入口**：`config.Poller`（`internal/config/poll.go`）、`Server.PollRoutes()` / `Server.reload()` / `Server.ReloadRoutes()`（`internal/server/routes.go`）；`POST` 只收 POST，校验失败回 400。
+- **校验失败**：保留旧快照继续服务，日志打 warn，接口返回 400 并带上完整错误列表；同时把**最后一次成功生效那份文件的原始字节**吐进进程工作目录的 **`routes.inuse.json`**（固定名、覆盖写，只留最近一次证据），让操作者拿真实基线去对照自己改坏的那份。首次加载就失败时不存在「正在使用的配置」，不落文件。
+- **不刷屏**：同一份坏内容只判一次、只落一份证据（按内容哈希去重）——轮询下这条是必需品，没有它每个周期都会重复拒绝一遍；文件消失之类的故障也只上报一次，重新读到完整内容后复位。
+- 拒绝记录同时进监控：overview 的 `routes.last_error` / `last_dump` / `dumps`，页头那行变警示色并把原因全文放在悬停提示里（见 [monitoring.md](monitoring.md)）。
 
 ## 8. WebUI 与文件的契约
 
@@ -141,7 +149,7 @@ routes.json: mounts[3].upstreams: 至少需要一个上游
 | 接口 | 语义 |
 |---|---|
 | `GET /admin/routes` | 返回文件内容 + 校验结果 + 当前 `etag`（内容 sha256） |
-| `PUT /admin/routes` | 请求头带 `If-Match: <etag>`；校验通过才落盘并 reload，返回新 `etag`；不匹配返回 412 |
+| `PUT /admin/routes` | 请求头带 `If-Match: <etag>`；校验通过才落盘（写完由第 7 节的周期检查自动生效），返回新 `etag`；不匹配返回 412 |
 | `POST /admin/routes/validate` | 只校验不落盘，供表单实时提示 |
 
 落盘方式固定：
@@ -160,13 +168,13 @@ routes.json: mounts[3].upstreams: 至少需要一个上游
 - 孤儿目录**不自动删除**：启动时扫一遍缓存根，把不在当前映射里的库名打成 warn 列出，交给人决定；配额淘汰只作用于当前挂载点，不碰孤儿。
 - `protocol` 不参与拼目录，改它不会换库；但换协议后路径解析规则不同，旧键通常解读不出新结构，表现为无法命中。
 
-## 10. 迁移（人工）
+## 10. 迁移（人工动作）
 
-代码只读 `routes.json`，不读 `config.yaml` 的 `mounts`，也不做自动转换、导出、回退或双读（见 AGENTS.md）：
+代码不读任何配置文件，也不做自动转换、导出、回退或双读（见 AGENTS.md）：
 
-- yaml 里还留着 `mounts` 段 → 直接删掉，内容按本文契约手抄进 `routes.json`；旧段被忽略，不报错也不导入。
+- 原来写在 `config.yaml` 里的运行参数逐项改写成同名环境变量，然后**删掉那个文件**：`listen` → `PIPEVINE_LISTEN`、`cache_dir` → `PIPEVINE_CACHE_DIR`、`cache_total_bytes` → `PIPEVINE_CACHE_TOTAL_BYTES`、`metadata_ttl` → `PIPEVINE_METADATA_TTL`、`fallback_cooldown` → `PIPEVINE_FALLBACK_COOLDOWN`、`upstream_header_timeout` → `PIPEVINE_UPSTREAM_HEADER_TIMEOUT`、`upstream_idle_timeout` → `PIPEVINE_UPSTREAM_IDLE_TIMEOUT`（`bandwidth` 与回源代理本来就是环境变量，不变）。
+- yaml 里还留着 `mounts` 段 → 直接删掉，内容按本文契约手抄进 `routes.json`；代码不认识那个文件，留着也不会被读到，缺 `routes.json` 就是启动失败。
 - 旧缓存目录不迁移、不改名：`mount` 或上游 `name` 变了就是新目录，旧目录留给人处理。
-- 迁移后的 `config.yaml` 只保留运行参数（`listen`、`cache_dir`、`cache_total_bytes`、各超时、日志带宽）。
 
 ## 11. 当前配置：五个挂载点
 
@@ -179,10 +187,13 @@ routes.json: mounts[3].upstreams: 至少需要一个上游
 | 文件 | 改动 |
 |---|---|
 | `internal/config/routes.go`（新增） | `routes.json` 结构体、解码与全量校验、JSON Pointer 报错、`DeriveID` |
-| `internal/config/config.go` | `Load(configPath, routesPath)`：yaml 只读运行参数，挂载点全部来自 routes.json |
-| `internal/server/server.go` | 路由表改为可原子替换的快照；新增 `ReloadRoutes()` 与 `POST /admin/routes/reload` |
-| `cmd/pipevine/main.go` | `-routes` 参数、`PIPEVINE_ROUTES` 环境变量、`SIGHUP` 处理、`-dump` 打印路由来源 |
-| `config.yaml` | 已删除 `mounts` 段，只剩运行参数 |
+| `internal/config/env.go`（新增） | 运行参数全部来自 `PIPEVINE_*`，flag 一次性覆盖（`Overrides`），错误按变量名一次报完 |
+| `internal/config/config.go` | `Load(overrides)`：环境变量取运行参数，挂载点全部来自 routes.json；无配置文件 |
+| `internal/config/poll.go`（新增） | `Poller`：每 `RoutesPoll` 重读路径，连续两轮内容一致才交付 |
+| `internal/server/routes.go`（新增） | 唯一的 `reload` 路径、`markLoaded`、拒绝时把生效配置吐成固定名 `routes.inuse.json`、监控用的 `RoutesState` |
+| `internal/server/server.go` | 路由表改为可原子替换的快照；`ReloadRoutes()` 与 `POST /admin/routes/reload` |
+| `cmd/pipevine/main.go` | `-routes` 等覆盖 flag、`SIGHUP` 处理、`srv.PollRoutes()`、`-dump` 打印路由来源 |
+| `config.yaml` | 已删除（运行参数全部改走 `PIPEVINE_*`，见第 10 节的人工动作） |
 
 ## 13. 本期不做
 

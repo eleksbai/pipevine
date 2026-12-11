@@ -1,13 +1,15 @@
 # pip：从 index-url 到缓存路径（当前实现）
 
-只描述**代码此刻的行为**，不涉及任何待落地的设计。目标态见 [index-url-simple.md](index-url-simple.md)（配置字段、URL 与目录布局的定稿）、[cache.md](cache.md)（**挂载点 / rel 层 / 包名@版本 / 上游** 四层布局）与 [routing.md](routing.md)（`routes.json`、上游 `name`），本文是它们的对照基线。
+只描述**代码此刻的行为**（磁盘布局、`rel` 推导、缓存键），不涉及任何待落地的设计。目标态见 [index-url-simple.md](index-url-simple.md)（配置字段、URL 与目录布局的定稿）、[cache.md](cache.md)（**挂载点 / rel 层 / 包名@版本 / 上游** 四层布局）与 [routing.md](routing.md)（`routes.json`、上游 `name`），本文是它们的对照基线。
+
+> 配置的载体已经换掉：仓库里**没有配置文件**，运行参数全部来自 `PIPEVINE_*` 环境变量，挂载点映射只读 `routes.json`（见 [routing.md](routing.md) 第 2 节）。下文凡出现 `config.yaml` 的片段，都是拆分之前的形态，保留只为说明 `mount` / `base` 与磁盘路径的对应关系。
 
 涉及的四个对象：
 
 | 对象 | 在哪 | 决定什么 |
 |---|---|---|
 | 客户端 `index-url` | 客户端命令行 | 客户端发出的 URL 前缀 + 项目名 |
-| `mount` | `config.yaml` 的 `mounts[].mount` | 服务端如何从 URL 切出相对路径 `rel`，以及缓存库目录名 |
+| `mount` | `routes.json` 的 `mounts[].mount` | 服务端如何从 URL 切出相对路径 `rel`，以及缓存库目录名 |
 | 上游 `url` | `mounts[].upstreams[]` | `rel` 拼到哪个地址后面回源 |
 | 缓存路径 | `<cache_dir>/<协议>/<id>/` 之下 | 对象落在磁盘的哪个位置；**现状不含包与版本目录** |
 
@@ -22,7 +24,7 @@ pypi、pytorch 走的是同一套代码，区别只在配置与上游自身的�
 
 ## 2. 客户端 index-url
 
-当前 `config.yaml` 里两个 pip 挂载点的上游 base 都写到了 host 根，因此**客户端 URL = 官方 URL 换域名**。
+拆分之前 `config.yaml` 里两个 pip 挂载点的上游 base 都写到了 host 根，因此**客户端 URL = 官方 URL 换域名**。现行 `routes.json` 把 base 写到了**索引页根**（`https://pypi.org/simple/`、`https://download.pytorch.org/whl/`），客户端 URL 因此少掉 `simple/`、`whl/` 那一段（见第 3 节末尾与 [index-url-simple.md](index-url-simple.md) 第 3 节）；下文按 host 根那组取值举例，讲的是 `rel` 的推导规则，规则本身不变。
 
 | 场景 | 客户端 | 说明 |
 |---|---|---|
@@ -42,7 +44,7 @@ pip 实际发出的两类请求：
 - 文件名里的 `+` 在 URL 里是 `%2B`，`rel` 原样保留百分号编码（磁盘名就是 `torch-2.10.0%2Bcu130-…whl`），只有在生成日志 label 时才反转义。
 - pip 不会请求挂载点根 `/pip/pypi/`、`/pip/pytorch/`；只有人工 curl 才会产生根索引缓存。
 
-## 3. 配置文件：mount 与 upstream
+## 3. 配置里的 mount 与 upstream（拆分前的 `config.yaml` 形态）
 
 ```yaml
 mounts:
@@ -164,7 +166,7 @@ mounts:
 | 上游 `url` 写法 | host 根（`https://pypi.org/`） | 上游**索引页根**（`https://pypi.org/simple/`、`…/whl/`） |
 | 客户端 index-url | `/pip/pypi/simple/`、`/pip/pytorch/whl/cu130/` | `/pip/pypi/`、`/pip/pytorch/cu130/`——少了 `simple/`、`whl/` 一段，**不是目标等价**，已下发的接入命令要跟着改 |
 | 上游标识 | 完整 URL / host | `upstreams[].name`（必填、不从 host 推导），作为缓存目录层与日志字段；数组顺序即优先级，没有 `enabled` / `note` |
-| 配置载体 | `config.yaml` 的 `mounts`（上游为字符串数组，含 `id`） | `routes.json`（WebUI 可整份读写、SIGHUP 热加载），无 `id`，新增可选 `index_ttl` |
+| 配置载体 | `config.yaml` 的 `mounts`（上游为字符串数组，含 `id`） | 已落地：`routes.json`（WebUI 可整份读写，改完由周期检查自动热重载，见 routing.md 第 7 节），无 `id`，新增可选 `index_ttl`；运行参数不在任何文件里，走 `PIPEVINE_*` |
 | 磁盘布局 | `<协议>/<id>/` + `_index/<rel>index.html` + 镜像 `rel` + `_maps/<sha8>.json` | `<cache_dir>/<mount>/[rel 层/]<包名>@<版本>/<上游名>/<文件>`，rel 层 = 索引页 `rel` 去掉最后一段（pypi 为空，pytorch 是 `cu130/`） |
 | 元数据 | 映射表落 `_maps/*.json`（文件名 → URL） | 版本目录内 `_meta.json` 只存 `created_at` / `upstream` / `index_url`，**不存文件清单**；文件 → URL 只存内存，需要回源时重解析索引页原文 |
 | 包/版本维度 | 无 | 版本目录为淘汰与管理单位，整体 `RemoveAll`；索引页刷新不建目录（懒更新） |
