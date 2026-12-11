@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="light">
+<html lang="zh-CN" data-theme="light" data-theme-mode="auto">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -9,10 +9,11 @@
 <title>Pipevine · 监控概览</title>
 <script>
 try {
-  var theme = localStorage.getItem('pipevine-theme');
-  if (theme !== 'light' && theme !== 'dark') theme = 'auto';
-  if (theme === 'auto') theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-  document.documentElement.setAttribute('data-theme', theme);
+  var mode = localStorage.getItem('pipevine-theme');
+  if (mode !== 'light' && mode !== 'dark') mode = 'auto';
+  var resolved = mode === 'auto' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : mode;
+  document.documentElement.setAttribute('data-theme-mode', mode);
+  document.documentElement.setAttribute('data-theme', resolved);
 } catch (e) {}
 </script>
 <style>
@@ -142,8 +143,11 @@ try {
   }
   .icon-btn:hover { background: var(--bg-mute); color: var(--text); }
   .topbar-right .icon-btn svg { width: 20px; height: 20px; }
-  html[data-theme="light"] .icon-sun { display: none; }
-  html[data-theme="dark"] .icon-moon { display: none; }
+  /* 图标表达「模式」而不是解析结果，否则跟随系统与手动固定长得一样。 */
+  .icon-btn .theme-icon { display: none; }
+  html[data-theme-mode="auto"] .icon-auto,
+  html[data-theme-mode="light"] .icon-sun,
+  html[data-theme-mode="dark"] .icon-moon { display: block; }
 
   .btn {
     display: inline-flex; align-items: center; justify-content: center; gap: 6px;
@@ -602,12 +606,16 @@ try {
   </div>
   <div class="topbar-right">
     <button id="pause" class="btn small ghost" type="button">暂停刷新</button>
-    <button id="theme" class="icon-btn" type="button" title="颜色模式：跟随系统，点击切到浅色" aria-label="颜色模式：跟随系统，点击切到浅色">
-      <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <button id="theme" class="icon-btn" type="button" title="颜色模式：跟随系统 / 浅色 / 深色，点击循环" aria-label="颜色模式：跟随系统 / 浅色 / 深色，点击循环">
+      <svg class="theme-icon icon-auto" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="9"></circle>
+        <path fill="currentColor" stroke="none" d="M12 3a9 9 0 0 0 0 18Z"></path>
+      </svg>
+      <svg class="theme-icon icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="4"></circle>
         <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
       </svg>
-      <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <svg class="theme-icon icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
       </svg>
     </button>
@@ -929,9 +937,14 @@ try {
 
   function applyTheme() {
     var mode = themeMode();
-    document.documentElement.setAttribute('data-theme',
-      mode === 'auto' ? (darkScheme.matches ? 'dark' : 'light') : mode);
-    var label = '颜色模式：' + THEME_NAMES[mode] + '，点击切到' + THEME_NAMES[nextThemeMode(mode)];
+    var resolved = mode === 'auto' ? (darkScheme.matches ? 'dark' : 'light') : mode;
+    document.documentElement.setAttribute('data-theme-mode', mode);
+    document.documentElement.setAttribute('data-theme', resolved);
+    var current = mode === 'auto' ? THEME_NAMES.auto + '（' + THEME_NAMES[resolved] + '）' : THEME_NAMES[mode];
+    var next = nextThemeMode(mode);
+    // auto 解析出的配色可能正等于下一档，说「切到浅色」像是没生效，这一步的语义是固定住。
+    var hint = mode === 'auto' ? '点击固定为' + THEME_NAMES[next] : '点击切到' + THEME_NAMES[next];
+    var label = '颜色模式：' + current + '，' + hint;
     var btn = $('theme');
     btn.title = label;
     btn.setAttribute('aria-label', label);
