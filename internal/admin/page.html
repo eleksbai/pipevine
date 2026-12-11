@@ -18,7 +18,9 @@ try {
 </script>
 <style>
   :root {
-    --bg: #ffffff;
+    /* 画布必须比板块暗一档，否则白卡片贴白背景、只剩 1px 描边，整页看着没有层次。
+       层级固定为 bg(画布) < panel(板块/按钮) < bg-soft(表头、行悬停) < bg-mute(标签、次级悬停)。 */
+    --bg: #f4f6f9;
     --bg-soft: #f7f8fa;
     --bg-mute: #eef1f5;
     --panel: #ffffff;
@@ -48,10 +50,10 @@ try {
     color-scheme: light;
   }
   html[data-theme="dark"] {
-    --bg: #0d1117;
-    --bg-soft: #131923;
-    --bg-mute: #1c2330;
-    --panel: #0f151d;
+    --bg: #0b0f15;
+    --bg-soft: #1a2331;
+    --bg-mute: #222d3d;
+    --panel: #131b26;
     --border: #232b38;
     --border-strong: #313b4c;
     --text: #e6edf5;
@@ -245,6 +247,7 @@ try {
     text-overflow: ellipsis;
   }
   .stat-s.warn { color: var(--warn); font-weight: 600; }
+  .stat-s.crit { color: var(--danger); font-weight: 600; }
 
   /* ------------------------------------------------ layout */
   .workspace {
@@ -316,24 +319,26 @@ try {
   .tasks-wrap { max-height: clamp(360px, 48vh, 680px); }
   .packages-wrap { max-height: clamp(360px, 62vh, 760px); }
   table { width: 100%; border-collapse: collapse; }
-  .tasks table { min-width: 1180px; table-layout: fixed; }
+  .tasks table { min-width: 1000px; table-layout: fixed; }
   .tasks th, .tasks td { padding-left: 10px; padding-right: 10px; }
-  /* 列宽含单元格左右内边距各 10px，固定列合计 1062，剩下的资源列自适应；
-     min-width 给资源列留至少 118px，容器再窄就横向滚动而不是把它压成 0。 */
+  /* 列宽含左右内边距各 10px：固定列合计 884，资源列自适应（1440 宽下剩 132）。
+     合计按 1440 宽下左列的实测可用宽 1016 收——主流笔记本上不该横向滚动，更不该把「状态」整列推出视野。
+     时间/进度/速率是不换行的数字，宽度按最长渲染值取（"12-11 18:31:55"、"149.9 MB / 15.0 MB"、"客户端断开"），
+     窄一格就折行：行高从 44 涨到 64，同样的可见高少掉三分之一行。 */
   .tasks th:nth-child(1) { width: 140px; }
-  .tasks th:nth-child(2) { width: 74px; }
-  .tasks th:nth-child(3) { width: 122px; }
-  .tasks th:nth-child(4) { width: 350px; }
-  .tasks th:nth-child(6) { width: 164px; }
-  .tasks th:nth-child(7) { width: 102px; }
-  .tasks th:nth-child(8) { width: 110px; }
+  .tasks th:nth-child(2) { width: 70px; }
+  .tasks th:nth-child(3) { width: 112px; }
+  .tasks th:nth-child(4) { width: 180px; }
+  .tasks th:nth-child(6) { width: 172px; }
+  .tasks th:nth-child(7) { width: 106px; }
+  .tasks th:nth-child(8) { width: 104px; }
   .tasks td:nth-child(3),
   .tasks td:nth-child(4),
   .tasks td:nth-child(5) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .tasks td:nth-child(5) { color: var(--text-faint); }
   /* 进行中的任务钉在表头下方，列表滚动时不动。
      top 由 JS 按表头实测高度写入；底色必须不透明，否则滚上来的已完成行会透出来。 */
-  .tasks tbody.live { position: sticky; z-index: 1; background: var(--panel); }
+  .tasks tbody.live { position: sticky; z-index: 3; background: var(--panel); }
   /* 行组背景按表格绘制层级排在后面的行之下，会被滚上来的已完成行盖住；
      给单元格自己上底色并提升层级，钉住的一段才真正挡住下方内容。 */
   .tasks tbody.live td { background: var(--panel); position: relative; z-index: 1; }
@@ -342,6 +347,23 @@ try {
   .tasks tbody tr.running td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
   .tasks tbody tr.split td { box-shadow: inset 0 -2px 0 var(--border-strong); }
   .tasks tbody tr.split td:first-child { box-shadow: inset 3px 0 0 var(--accent), inset 0 -2px 0 var(--border-strong); }
+  /* 状态列钉在右边缘：容器窄到必须横向滚动时（1280 及以下），唯一要盯的一列不能被推走。
+     底色必须不透明，否则滚过来的进度/速率列会透出来。
+     层级从外到内固定为 钉住的表头状态格 5 > 表头 4 > 钉住的进行中行组 3 > 已完成行的状态格 1 > 普通单元格：
+     已完成段在 DOM 里排在钉住段之后，两者同级时后来者赢，进行中那几行的状态会被下面的行盖掉。 */
+  .tasks thead th:nth-child(8) {
+    position: sticky; right: 0; z-index: 5;
+    background: var(--bg-soft);
+    border-left: 1px solid var(--border);
+  }
+  .tasks thead th { z-index: 4; }
+  .tasks tbody td:nth-child(8) {
+    position: sticky; right: 0; z-index: 1;
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+  }
+  .tasks tbody.live td:nth-child(8) { z-index: 2; }
+  .tasks tbody tr:hover td:nth-child(8) { background: var(--bg-soft); }
   .packages table { min-width: 0; table-layout: fixed; }
   .packages th:nth-child(2), .packages td:nth-child(2) { width: 150px; }
   .packages th:nth-child(3), .packages td:nth-child(3) { width: 54px; }
@@ -386,19 +408,22 @@ try {
   /* ------------------------------------------------ mounts */
   .mounts-panel { display: flex; flex-direction: column; min-height: 0; }
   .mounts-wrap { max-height: clamp(260px, 36vh, 400px); }
-  .mounts-table { min-width: 1072px; table-layout: fixed; }
-  .mounts-table th:nth-child(1) { width: 46px; }
-  .mounts-table th:nth-child(2) { width: 182px; }
+  /* 列宽按 1440 宽下挂载点表的实际可用宽（实测 1016）收：固定列合计 948，上游列自适应拿剩下的 68。
+     每列都量过表头与内容的真实宽度，合计一旦超过可用宽就要横向滚动，滚出视野的正是最右边的「使用说明」。
+     上游列是「点击查看完整上游」的折叠列，截断可接受。 */
+  .mounts-table { min-width: 1016px; table-layout: fixed; }
+  .mounts-table th:nth-child(1) { width: 54px; }
+  .mounts-table th:nth-child(2) { width: 180px; }
   .mounts-table th:nth-child(3) { width: 98px; }
-  .mounts-table th:nth-child(4) { width: 56px; }
-  .mounts-table th:nth-child(5) { width: 82px; }
-  .mounts-table th:nth-child(6) { width: 124px; }
+  .mounts-table th:nth-child(4) { width: 46px; }
+  .mounts-table th:nth-child(5) { width: 80px; }
+  .mounts-table th:nth-child(6) { width: 96px; }
   .mounts-table th:nth-child(7) { width: 42px; }
   .mounts-table th:nth-child(8) { width: 64px; }
   .mounts-table th:nth-child(9) { width: 76px; }
   .mounts-table th { padding: 8px 10px; }
-  .mounts-table th.btn-col { width: 80px; padding: 8px 2px; text-align: center; }
-  .mounts-table th.btn-col:last-child { width: 66px; }
+  .mounts-table th.btn-col { width: 70px; padding: 8px 2px; text-align: center; }
+  .mounts-table th.btn-col:last-child { width: 72px; }
   .mounts-table td { padding: 8px 10px; vertical-align: middle; white-space: nowrap; }
   .mounts-table th:nth-child(n+3):nth-child(-n+9),
   .mounts-table td:nth-child(n+3):nth-child(-n+9) { padding-left: 6px; padding-right: 6px; }
@@ -418,7 +443,9 @@ try {
     position: fixed;
     z-index: 40;
     width: max-content;
-    max-width: calc(100vw - 24px);
+    /* 客户端 UA 与请求 URI 是一整行 JSON，max-content 会把浮层撑到接近整屏宽、盖住两张表；
+       封顶 720，长值靠 word-break 折行，窄屏再退到视口宽。 */
+    max-width: min(720px, calc(100vw - 24px));
     min-width: 260px;
     max-height: min(62vh, 480px);
     overflow: auto;
@@ -435,7 +462,7 @@ try {
   .cell-pop .examples { min-width: 340px; }
   .examples { display: grid; gap: 7px; }
   .example { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; background: var(--panel); }
-  .example-head { display: flex; align-items: center; gap: 7px; padding: 6px 9px; border-bottom: 1px solid var(--border); background: var(--bg); }
+  .example-head { display: flex; align-items: center; gap: 7px; padding: 6px 9px; border-bottom: 1px solid var(--border); background: var(--bg-soft); }
   .example-head .copy-btn { margin-left: auto; }
   .example-cmd { margin: 0; padding: 9px 11px; font: 12.5px/1.6 var(--mono); white-space: pre; overflow-x: auto; color: var(--text); }
   .copy-btn {
@@ -500,9 +527,13 @@ try {
     .stats { margin-bottom: 12px; }
     .workspace { flex: 1 1 auto; min-height: 0; margin-bottom: 12px; align-items: stretch; }
     .left-col { min-height: 0; }
-    .tasks { flex: 1 1 auto; min-height: 0; }
+    /* 左列两块按可用高配比切分，而不是「挂载点按内容占满、任务表捡剩下」。
+       挂载点是静态配置、几行就到底；任务表每秒变，被压到 82px（约 2 行）就失去了意义。
+       6:5 而非 1:1：任务面板表头多两行说明文字，等高时它反而少装一行。
+       basis 必须是 0：auto 会用内容高做基数，短的任务表永远抢不过长的挂载点表。 */
+    .tasks { flex: 6 1 0; min-height: 200px; }
     .tasks .table-wrap { flex: 1 1 auto; min-height: 0; max-height: none; }
-    .mounts-panel { flex: 0 0 auto; max-height: clamp(260px, 36vh, 400px); }
+    .mounts-panel { flex: 5 1 0; min-height: 140px; }
     .mounts-panel .table-wrap { flex: 1 1 auto; min-height: 0; max-height: none; }
     .packages { min-height: 0; }
     .packages .table-wrap { flex: 1 1 auto; min-height: 0; max-height: none; }
@@ -550,6 +581,11 @@ try {
     .tasks td:nth-child(6) { grid-column: 1 / 3; grid-row: 3; color: var(--text-faint); font-size: 12px; }
     .tasks td:nth-child(7) { display: none; }
     .tasks td:nth-child(8) { grid-column: 3; grid-row: 1; justify-self: end; }
+    /* 卡片布局不存在横向滚动：吸附、底色、分隔边框都变成噪声，整条撤掉 */
+    .tasks tbody td:nth-child(8) {
+      position: static; right: auto; z-index: auto;
+      background: transparent; border-left: 0;
+    }
     .tasks td.empty { grid-column: 1 / -1; grid-row: 1; padding: 28px 0; }
     .tasks tr:hover { background: var(--bg-soft); }
 
@@ -754,6 +790,7 @@ try {
     packageTimer: null,
     mountSig: null,
     mountNodes: new Map(),
+    taskNodes: new Map(),
     chipSig: null,
     chipButtons: new Map(),
   };
@@ -978,10 +1015,17 @@ try {
     $('k-used').textContent = fmtBytes(t.used_bytes);
     var disk = d.disk || {};
     var quota = t.quota_limited ? '配额 ' + fmtBytes(t.quota_bytes) : '未配置配额（不淘汰）';
+    // 着色只看磁盘本身还剩多少：剩余 <10 GiB 红，已用 ≥95% 且剩余 <20 GiB 黄。
+    // 后端 warning（>90% 且剩余 <10 GiB）在几百 GB 的卷上几乎永远为假，只用来加「磁盘空间不足」前缀；
+    // 页面不能因为它是假就把已经很紧的磁盘显示成最弱的次级灰。
+    var GiB = 1 << 30;
+    var hot = disk.free_bytes < 10 * GiB;
+    var warm = !hot && disk.used_percent >= 95 && disk.free_bytes < 20 * GiB;
     var diskMsg = (disk.warning ? '磁盘空间不足：' : '磁盘') + '已用 ' + disk.used_percent + '% · 剩余 ' + fmtBytes(disk.free_bytes);
     var subLine = $('k-used-sub');
     subLine.textContent = quota + ' · ' + diskMsg;
-    subLine.classList.toggle('warn', !!disk.warning);
+    subLine.classList.toggle('warn', warm);
+    subLine.classList.toggle('crit', hot);
     subLine.title = '缓存目录所在文件系统：总量 ' + fmtBytes(disk.total_bytes) + ' · 可用 ' + fmtBytes(disk.free_bytes);
 
     $('k-hits').textContent = hits + ' / ' + misses;
@@ -1076,14 +1120,15 @@ try {
   }
 
   // popCell 给折叠了完整内容的单元格接上点击浮层：就地展开、按内容自动撑宽，值逐行可复制。
-  // 浮层是点击那一刻的快照——任务表每秒整表重建，不跟随单元格移动，点浮层外即关。
-  function popCell(cell, title, pairs) {
+  // title/pairs 用取值函数传：任务行会被复用，直接传数组就把浮层冻在建行的那一帧了。
+  // 浮层位置仍是点击那一刻的快照——不跟随单元格移动，点浮层外即关。
+  function popCell(cell, titleOf, pairsOf) {
     cell.classList.add('pop-cell');
     cell.addEventListener('click', function (e) {
       e.stopPropagation();
       openMountPop(cell, function (pop) {
-        pop.appendChild(el('h4', '', title));
-        pairs.forEach(function (p) {
+        pop.appendChild(el('h4', '', titleOf()));
+        pairsOf().forEach(function (p) {
           if (p[1] === null || p[1] === undefined || p[1] === '') return;
           var line = el('div', 'pop-line');
           line.appendChild(el('span', '', p[0] + '：' + p[1]));
@@ -1367,50 +1412,95 @@ try {
     return seg;
   }
 
-  function taskRow(t) {
-    var tr = el('tr');
-    if (!t.finished_at) tr.className = 'running';
+  function taskPopTitle(t) {
+    return (t.mount || '—') + ' · ' + (t.kind === 'download' ? '回源' : '客户端');
+  }
 
-    var started = td(fmtDateTime(t.started_at), 'mono');
-    started.title = fmtFullTime(t.started_at);
-    tr.appendChild(started);
-
-    var type = el('td');
-    type.appendChild(el('span', 'tag ' + (t.kind === 'download' ? 'tag-cache' : 'tag-normal'),
-      t.kind === 'download' ? '回源' : '客户端'));
-    tr.appendChild(type);
-
-    var popTitle = (t.mount || '—') + ' · ' + (t.kind === 'download' ? '回源' : '客户端');
-    var popPairs = [['挂载点', t.mount], ['包名版本', t.label], ['缓存键', t.key],
+  function taskPopPairs(t) {
+    return [['挂载点', t.mount], ['包名版本', t.label], ['缓存键', t.key],
       ['请求 URI', t.uri], ['上游', t.upstream],
       ['客户端', [t.client, t.agent].filter(Boolean).join(' · ')]];
+  }
 
-    var mount = td(t.mount, 'mono');
-    popCell(mount, popTitle, popPairs);
-    tr.appendChild(mount);
-
-    var pkg = td(pkgCell(t));
-    popCell(pkg, popTitle, popPairs);
-    tr.appendChild(pkg);
-
+  function taskResText(t) {
     var sub = t.uri || t.key || '';
     if (t.kind === 'download' && t.upstream) {
       sub = hostOf(t.upstream) + (sub ? ' · ' + sub : '');
     }
-    var res = td(sub || '—');
-    popCell(res, popTitle, popPairs);
-    tr.appendChild(res);
+    return sub || '—';
+  }
 
-    var progress = t.finished_at
-      ? '— / ' + fmtBytes(t.total > 0 ? t.total : t.bytes)
-      : fmtBytes(t.bytes) + (t.total > 0 ? ' / ' + fmtBytes(t.total) : '');
-    tr.appendChild(td(progress, 'num progress'));
-    tr.appendChild(td(fmtRate(t.rate), 'num'));
+  function taskProgressText(t) {
+    if (t.finished_at) return '— / ' + fmtBytes(t.total > 0 ? t.total : t.bytes);
+    return fmtBytes(t.bytes) + (t.total > 0 ? ' / ' + fmtBytes(t.total) : '');
+  }
 
-    var st = el('td');
-    st.appendChild(stateTag(t.state));
-    tr.appendChild(st);
-    return tr;
+  function setText(cell, text) {
+    var want = (text === null || text === undefined || text === '') ? '—' : String(text);
+    if (cell.textContent !== want) cell.textContent = want;
+  }
+
+  // 一行拆成「骨架建一次、内容每秒刷」：整表重建会把正在读的那行连文字选中一起打掉，
+  // 而同一 id 的行每秒真正会动的只有进度、速率、状态三格。
+  function buildTaskRow(t) {
+    var node = {tr: el('tr'), task: t};
+    node.started = el('td', 'mono');
+    node.type = el('td');
+    node.mount = el('td', 'mono');
+    node.pkg = el('td');
+    node.res = el('td');
+    node.progress = el('td', 'num progress');
+    node.rate = el('td', 'num');
+    node.st = el('td');
+    [node.started, node.type, node.mount, node.pkg, node.res, node.progress, node.rate, node.st]
+      .forEach(function (c) { node.tr.appendChild(c); });
+    var title = function () { return taskPopTitle(node.task); };
+    var pairs = function () { return taskPopPairs(node.task); };
+    popCell(node.mount, title, pairs);
+    popCell(node.pkg, title, pairs);
+    popCell(node.res, title, pairs);
+    updateTaskRow(node, t);
+    return node;
+  }
+
+  function updateTaskRow(node, t) {
+    node.task = t;
+    node.tr.classList.toggle('running', !t.finished_at);
+    var started = fmtDateTime(t.started_at);
+    setText(node.started, started);
+    node.started.title = fmtFullTime(t.started_at);
+    setText(node.mount, t.mount);
+    setText(node.pkg, pkgCell(t));
+    setText(node.res, taskResText(t));
+    setText(node.progress, taskProgressText(t));
+    setText(node.rate, fmtRate(t.rate));
+
+    var typeName = t.kind === 'download' ? '回源' : '客户端';
+    swapTag(node.type, 'tag ' + (t.kind === 'download' ? 'tag-cache' : 'tag-normal'), typeName);
+    var st = stateTag(t.state);
+    swapTag(node.st, st.className, st.textContent, st.title);
+  }
+
+  // swapTag 只在字面量真的变了才重建 <span class="tag">：样式全在 class 上，逐属性写更啰嗦。
+  function swapTag(cell, cls, text, title) {
+    var old = cell.firstChild;
+    if (old && old.className === cls && old.textContent === text && old.title === (title || '')) return;
+    cell.textContent = '';
+    var tag = el('span', cls, text);
+    if (title) tag.title = title;
+    cell.appendChild(tag);
+  }
+
+  // 只把顺序错掉的节点挪到该在的位置，其余留在原地：整段重排会让正在看的那行跳走。
+  function syncRows(tbody, nodes) {
+    for (var i = 0; i < nodes.length; i++) {
+      var have = tbody.children[i];
+      if (have === nodes[i].tr) continue;
+      tbody.insertBefore(nodes[i].tr, have || null);
+    }
+    while (tbody.children.length > nodes.length) {
+      tbody.removeChild(tbody.lastElementChild);
+    }
   }
 
   function renderTasks(d) {
@@ -1420,23 +1510,38 @@ try {
     var list = taskList(d);
     var live = $('task-rows-live');
     var tbody = $('task-rows');
-    live.textContent = '';
-    tbody.textContent = '';
     $('task-count').textContent = list.length ? '(' + list.length + ')' : '';
     $('task-info').textContent = '进行中 ' + activeIds.size + ' · 最近完成 ' + finished + ' · 进行中固定在顶部，按开始时间倒序';
     if (!list.length) {
+      state.taskNodes.clear();
+      live.textContent = '';
       emptyRow(tbody, 8, '启动后还没有任务');
       return;
     }
+    var liveNodes = [];
+    var doneNodes = [];
+    var seen = new Set();
     list.forEach(function (t) {
-      (t.finished_at ? tbody : live).appendChild(taskRow(t));
+      var node = state.taskNodes.get(t.id);
+      if (node) updateTaskRow(node, t);
+      else {
+        node = buildTaskRow(t);
+        state.taskNodes.set(t.id, node);
+      }
+      seen.add(t.id);
+      (t.finished_at ? doneNodes : liveNodes).push(node);
     });
+    state.taskNodes.forEach(function (node, id) {
+      if (!seen.has(id)) state.taskNodes.delete(id);
+    });
+    syncRows(live, liveNodes);
+    syncRows(tbody, doneNodes);
     // 钉住的一段要压在表头下方，偏移只能按表头实测高度给；窄屏表头隐藏，高度自然是 0
     var head = live.closest('table').querySelector('thead');
     live.style.top = Math.round(head.getBoundingClientRect().height) + 'px';
-    if (live.children.length && tbody.children.length) {
-      live.lastElementChild.className = 'running split';
-    }
+    // 分界线只落在进行中的最后一行；节点会被复用，上一行的 split 必须每次重判而不是只写一次
+    var split = liveNodes.length && doneNodes.length ? liveNodes[liveNodes.length - 1] : null;
+    liveNodes.forEach(function (n) { n.tr.classList.toggle('split', n === split); });
   }
 
   /* -------------------------------------------------- package list */
@@ -1491,10 +1596,10 @@ try {
       var pairs = [['包名版本', p.label], ['挂载点', p.mount], ['命中', String(p.hits)],
         ['最近访问', fmtFullTime(p.last)]];
       var name = el('td', 'pkg-name', p.label);
-      popCell(name, p.label, pairs);
+      popCell(name, function () { return p.label; }, function () { return pairs; });
       tr.appendChild(name);
       var mount = el('td', 'pkg-mount', p.mount);
-      popCell(mount, p.label, pairs);
+      popCell(mount, function () { return p.label; }, function () { return pairs; });
       tr.appendChild(mount);
       tr.appendChild(td(p.hits, 'num'));
       tbody.appendChild(tr);
