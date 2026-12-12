@@ -176,11 +176,11 @@ routes.json: mounts[3].upstreams: at least one upstream is required
 - yaml 里还留着 `mounts` 段 → 直接删掉，内容按本文契约手抄进 `routes.json`；代码不认识那个文件，留着也不会被读到，缺 `routes.json` 就是启动失败。
 - 旧缓存目录不迁移、不改名：`mount` 或上游 `name` 变了就是新目录，旧目录留给人处理。
 
-## 11. 当前配置：五个挂载点
+## 11. 当前配置：六个挂载点
 
 实际映射只写在仓库根的 [`routes.json`](../routes.json)，本文不再重复其内容，避免文档与配置两份漂移。
 
-五个挂载点：pip 两个（`/pip/pypi/`、`/pip/pytorch/`），apt 三个（`/apt/ubuntu/`，以及 22.04 的 `/apt/nvidia-cuda-2204/` 与 24.04 的 `/apt/nvidia-cuda-2404/`，两套 CUDA 包不能混用）。pip 的 base 写到**索引页根**，客户端 URL 因此不含 `simple/`、`whl/`；apt 的 base 仍是仓库根（`deb` URI 就是它）。
+六个挂载点：pip 两个（`/pip/pypi/`、`/pip/pytorch/`），apt 四个（`/apt/ubuntu/`、`/apt/debian/`，以及 22.04 的 `/apt/nvidia-cuda-2204/` 与 24.04 的 `/apt/nvidia-cuda-2404/`，两套 CUDA 包不能混用）。pip 的 base 写到**索引页根**，客户端 URL 因此不含 `simple/`、`whl/`；apt 的 base 仍是仓库根（`deb` URI 就是它）。
 
 ## 12. 落地位置
 

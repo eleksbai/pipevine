@@ -72,6 +72,7 @@
 | `/npm/npmjs/` | `https://registry.npmjs.org/` 主；`https://registry.npmmirror.com/` 备 | `npm config set registry http://127.0.0.1:6181/npm/npmjs/` |
 | `/go/goproxy/` | `https://proxy.golang.org/` 主；`https://goproxy.cn/` 备 | `GOPROXY=http://127.0.0.1:6181/go/goproxy` |
 | `/apt/ubuntu/` | `http://archive.ubuntu.com/ubuntu/` | `deb http://127.0.0.1:6181/apt/ubuntu/ noble main` |
+| `/apt/debian/` | `http://deb.debian.org/debian/` | `deb http://127.0.0.1:6181/apt/debian/ trixie main` |
 | `/apt/nvidia-cuda-2204/` | `https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/` | `deb http://127.0.0.1:6181/apt/nvidia-cuda-2204/ /` |
 | `/apt/nvidia-cuda-2404/` | `https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/` | `deb http://127.0.0.1:6181/apt/nvidia-cuda-2404/ /` |
 | docker `hub` `:8083` | `registry-1.docker.io` | `registry-mirrors: ["http://127.0.0.1:8083"]` |

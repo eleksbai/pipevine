@@ -27,6 +27,14 @@
     },
     {
       "protocol": "apt",
+      "mount": "/apt/debian/",
+      "upstreams": [
+        { "name": "official", "url": "http://deb.debian.org/debian/" },
+        { "name": "aliyun", "url": "http://mirrors.aliyun.com/debian/" }
+      ]
+    },
+    {
+      "protocol": "apt",
       "mount": "/apt/nvidia-cuda-2204/",
       "upstreams": [
         { "name": "official", "url": "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/" }

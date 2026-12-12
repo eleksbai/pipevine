@@ -111,6 +111,10 @@ uv pip install --trusted-host 127.0.0.1  --index-url http://127.0.0.1:6181/pip/p
 # apt —— Ubuntu
 deb http://127.0.0.1:6181/apt/ubuntu/ noble main universe
 
+# apt —— Debian（官方源不在按版本分仓，发行代号写在客户端 URL 的 dists 段）
+deb http://127.0.0.1:6181/apt/debian/ bookworm main
+deb http://127.0.0.1:6181/apt/debian/ trixie main contrib non-free
+
 # apt —— NVIDIA CUDA（仓库根有平铺的 Packages，无 dists/；22.04 与 24.04 分两个挂载点，不能混用）
 deb http://127.0.0.1:6181/apt/nvidia-cuda-2204/ /
 deb http://127.0.0.1:6181/apt/nvidia-cuda-2404/ /
