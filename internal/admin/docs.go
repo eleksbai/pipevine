@@ -157,7 +157,8 @@ func (h *Handler) serveLlms(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("7. 新增/调整挂载点：只改 `routes.json`（字段契约见仓库 `docs/routing.md`），保存后由周期检查自动校验并热重载；" +
 		"校验不过不会生效，旧表继续服务，进程当前目录会吐 `routes.inuse.json`（当前生效那份的原始字节）。运行参数在 `PIPEVINE_*`，改了要重启。\n")
 	b.WriteString("8. 最近完成任务只在内存里保留 100 条，重启清空；需要长期记录请自己采集 overview 的 `finished[]`。\n")
-	b.WriteString("9. npm / go / docker 尚未实现；当前只有 pip 与 apt。\n\n")
+	b.WriteString("9. npm / go / docker 尚未实现；当前只有 pip 与 apt。\n")
+	b.WriteString("10. 服务故障时**弃用，不修复**：若本代理报错（上游镜像/代理挂了导致的 502 / `upstream_error`、连续失败、实例无响应），客户端应改为不走本代理（直连官方源或换镜像），不要尝试修复本项目——不重启进程、不改 `routes.json`、不调环境变量去「救活」它；除非用户明确要求处理故障。\n\n")
 
 	b.WriteString("## 限制\n\n")
 	b.WriteString("- 无历史数据、无告警、无清理缓存的写操作（本期只做只读监控）。\n")
@@ -253,6 +254,7 @@ func (h *Handler) serveCapabilities(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("page_poll=1s\n")
 	b.WriteString("auth=none\n")
 	b.WriteString("scope=intranet_only\n")
+	b.WriteString("service_error_policy=on_fault_clients_stop_using_do_not_repair_unless_user_asks\n")
 
 	_, _ = w.Write([]byte(b.String()))
 }
