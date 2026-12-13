@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Pipevine pip/apt 包缓存代理的监控概览页：提供 pip / apt 包的首次回源落盘、后续本地命中的缓存加速。本页供人在浏览器查看缓存占用、命中率与进行中的任务；程序与 AI Agent 无需解析本页：请直接读取 /llms.txt（使用说明）与 /capabilities.txt（能力清单），数据走 /admin/api/* JSON 接口。">
 <link rel="llms" type="text/plain" href="/llms.txt" title="Pipevine LLM instructions">
 <link rel="alternate" type="text/plain" href="/capabilities.txt" title="Pipevine capabilities">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%233b82f6'/%3E%3Cpath d='M12 5l6 3.5v7L12 19l-6-3.5v-7z' fill='none' stroke='%23fff' stroke-width='1.6' stroke-linejoin='round'/%3E%3Cpath d='M6 8.5l6 3.5 6-3.5M12 12v7' fill='none' stroke='%23fff' stroke-width='1.6' stroke-linejoin='round'/%3E%3C/svg%3E">
@@ -197,9 +198,8 @@ try {
     min-width: 0;
     display: flex; align-items: baseline; justify-content: flex-end;
     gap: 9px; flex-wrap: wrap;
+    color: var(--text-mute); font-size: 13.5px;
   }
-  .agent-copy strong { font-size: 13.5px; font-weight: 650; white-space: nowrap; }
-  .agent-copy span { color: var(--text-mute); font-size: 13.5px; }
   .agent-copy code { color: var(--accent-strong); background: var(--accent-soft); padding: 0 4px; border-radius: 4px; font-size: 12.5px; }
   .agent-inline .btn { flex: none; height: 36px; padding: 0 16px; font-size: 13.5px; }
 
@@ -600,7 +600,6 @@ try {
     .page-head { gap: 8px; }
     .agent-inline { flex-direction: column; align-items: stretch; gap: 8px; }
     .agent-copy { display: block; }
-    .agent-copy strong { display: block; margin-bottom: 2px; }
     .agent-inline .btn { width: 100%; }
     .stat { padding: 12px; }
     .stat-v { font-size: clamp(26px, 7vw, 34px); }
@@ -634,11 +633,11 @@ try {
       </svg>
     </span>
     <span class="brand-name">Pipevine</span>
-    <span class="brand-sub">内网 pip / apt 缓存代理。首次请求回源并落盘，之后直接命中本地。</span>
+    <span class="brand-sub">pip / apt 包缓存代理。首次请求回源并落盘，之后直接命中本地。</span>
   </a>
   <div class="topbar-mid">
     <span id="status" class="badge badge-mute"><span class="dot"></span>连接中</span>
-    <span class="top-meta">内网</span>
+    <span class="top-meta">只读</span>
   </div>
   <div class="topbar-right">
     <button id="pause" class="btn small ghost" type="button">暂停刷新</button>
@@ -669,10 +668,9 @@ try {
     </div>
     <div class="agent-inline">
       <div class="agent-copy">
-        <strong>接入 Agent</strong>
-        <span>把根地址复制给 Agent。它会读取 <code>llms.txt</code> 与 <code>capabilities.txt</code>，知道如何配置客户端、拉包和查询监控。</span>
+        <span>把接入信息直接发给 Agent，它会读 <code>llms.txt</code> 自行配置客户端。</span>
       </div>
-      <button id="copy-root" class="btn primary" type="button">复制接入地址</button>
+      <button id="copy-root" class="btn primary" type="button" disabled title="等概览加载后可复制">复制 Agent 接入信息</button>
     </div>
   </div>
 
@@ -763,7 +761,7 @@ try {
   </div>
 
   <footer class="foot">
-    <span>无鉴权 · 仅限内网</span>
+    <span>无鉴权 · 只读监控</span>
     <span>占用由 du -sk 统计 · 最近任务仅存内存，重启清空</span>
     <span class="spacer"></span>
     <a href="https://github.com/eleksbai/pipevine" target="_blank" rel="noreferrer">GitHub</a>
@@ -784,6 +782,7 @@ try {
     paused: false,
     channel: '',
     overviewBusy: false,
+    agentMounts: [],
     packageBusy: false,
     packageQueued: false,
     overviewTimer: null,
@@ -911,7 +910,9 @@ try {
   function wireCopy(btn, getText) {
     var icon = btn.classList.contains('icon-btn');
     btn.addEventListener('click', function () {
-      copyText(getText()).then(function () {
+      var text = getText();
+      if (text === null) return; // 文案自己提示过了，不复制
+      copyText(text).then(function () {
         var old = icon ? '' : btn.textContent;
         btn.classList.add('copied');
         if (!icon) btn.textContent = '已复制';
@@ -998,13 +999,27 @@ try {
     darkScheme.addEventListener('change', function () { mode = applyTheme(); });
   }
   function initAgent() {
-    wireCopy($('copy-root'), function () { return location.origin + '/'; });
+    // 协议取自页面每秒轮询的 overview（即当前生效的 routes.json），复制时不另发请求。
+    wireCopy($('copy-root'), function () {
+      var seen = {}, caps = [];
+      (state.agentMounts || []).forEach(function (p) {
+        if (p && !seen[p]) { seen[p] = 1; caps.push(p); }
+      });
+      if (!caps.length) {
+        toast('还没有任何挂载点：请先在 routes.json 配置路由（保存后自动热重载），再复制接入信息');
+        return null; // 不复制半句没把握的文案
+      }
+      return 'Pipevine 包缓存代理，支持 ' + caps.join('、') + '：命中走本地缓存，失败自动回源，配置指引：' + location.origin + '/llms.txt';
+    });
   }
 
   /* -------------------------------------------------- overview */
   function renderOverview(d) {
     var t = d.totals || {};
     var mounts = d.mounts || [];
+    state.agentMounts = mounts.map(function (m) { return m.protocol; });
+    // 首轮 overview 回来才放开复制：没有挂载点数据时宁可点不了，不写半句没把握的文案。
+    $('copy-root').disabled = false;
     var hits = t.hits || 0;
     var misses = t.misses || 0;
     var fails = t.fails || 0;

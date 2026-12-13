@@ -8,11 +8,11 @@
 
 | 路径 | 内容 |
 |---|---|
-| `GET /`、`GET /admin/` | HTML 监控页：最近任务、挂载点与包列表；任务每 1 秒轮询，包列表每 15 秒刷新 |
+| `GET /`、`GET /admin/` | HTML 监控页（**给人看**；Agent 不解析页面 HTML，机器入口是 `/llms.txt`、`/capabilities.txt` 与下面的 JSON 接口）：最近任务、挂载点与包列表；任务每 1 秒轮询，包列表每 15 秒刷新 |
 | `GET /admin/api/overview` | 实时任务、挂载点用量、本次运行计数（JSON） |
 | `GET /admin/api/access?limit=<n>&mount=<挂载点>` | 最近访问（JSON）；内存保留最近 1000 条，默认 100，最大 1000 |
 | `GET /admin/api/catalog?mount=<挂载点>` | 指定挂载点的缓存对象清单（JSON）；不写 `mount` 返回全部。对象按最近访问降序，单挂载点最多 1000 条，计数为全量 |
-| `GET /llms.txt` | 面向 AI 的项目使用说明（按当前配置动态生成） |
+| `GET /llms.txt` | 面向客户端 Agent 的接入说明（按当前配置动态生成）；含接入约定：**直接写进客户端配置、不做探测/试装等预验证**，是否走缓存由部署方变量（约定 `PIPEVINE_BASE`，挂载地址 = `$PIPEVINE_BASE/<挂载点>`）控制，变量为空即直连官方源 |
 | `GET /capabilities.txt` | 机器可读能力清单（键值行） |
 | `POST /admin/routes/reload` | 手动重读 `routes.json`（日常改动由每 1 秒的内容检查自动生效，这条用来立即生效或拿错误列表）；校验失败保留旧表、返回 400，并把当前生效那份吐成 `routes.inuse.json` |
 
@@ -331,7 +331,7 @@ curl -s 'http://127.0.0.1:6181/admin/api/catalog?mount=/pip/pypi/'
 
 两者都由当前 `routes.json` 与运行参数动态生成，不内置上游地址：
 
-- `/llms.txt`：Markdown，说明项目是什么、当前挂载点与客户端命令、缓存语义、监控接口、数据口径、给 AI 的使用规则与限制。
+- `/llms.txt`：Markdown，只写客户端需要的内容：用途、机器可读入口指引（capabilities.txt）、按当前 `routes.json` 生成的挂载点表（含上游与客户端配置命令）、`PIPEVINE_BASE` 开关控制的 Dockerfile 接入示例（pip + apt）、使用提示（直接接入不探测、报错即弃用、`X-Pipevine-Cache`）与一句带过的监控取数；服务端自身的配置与内部机制不写在这里。
 - `/capabilities.txt`：键值行，包含 `service`、`repository`、`api_version`、`mount=...` 列表、`endpoint=...`、缓存头语义（`cache_state_header`，仍是判定四值）、过程态与终态词表（`task_states_process` / `task_states_terminal`）、计数口径（`counter_semantics`）、计数持久化方式与鉴权范围；适合程序解析。
 
 修改挂载点或配额后，两者随 `routes.json` 的自动热重载一起变化（保存即生效，见 `routing.md` 第 7 节），不需要改代码，也不需要重启。
@@ -355,7 +355,7 @@ curl -s 'http://127.0.0.1:6181/admin/api/catalog?mount=/pip/pypi/'
 ## 9. 明确不做
 
 - 独立端口 / 独立进程：同端口已能满足「后台挂掉不影响数据面」，且 Docker 不需要新增映射。
-- 鉴权：沿用「能进入内网即视为可信」；需要更强边界时在反向代理层加认证，不在本项目内置。
+- 鉴权：进程内置零鉴权，能连到监听端口即视为可用；部署在内网还是公网由部署方决定，需要更强边界时在反向代理层加认证，不在本项目内置。
 - 历史曲线与告警：页面只显示当前快照；需要长期数据请自行采集 overview 接口。
 - 最近任务在内存里保留活跃任务与最近完成 100 条，最近访问 API 在内存保留 1000 条；重启清空，不做持久化，也不做完整审计日志。
 - 缓存清单与命中计数都只在内存：启动扫描建基线，重启后命中归零；对象数与包数重启即恢复，命中数不恢复。
