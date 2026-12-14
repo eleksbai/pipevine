@@ -53,29 +53,21 @@ func (h *Handler) serveLlms(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("\n")
 
 	// Dockerfile 示例：路径取本实例第一个 pip / apt 挂载点，可直接复制运行。
-	if aptPath, pipPath := examplePaths(mounts); aptPath != "" || pipPath != "" {
+	if apt, pip := exampleMounts(mounts); apt != nil || pip != nil {
 		b.WriteString("### Dockerfile 示例（build-arg `PIPEVINE_BASE` 控制开关）\n\n")
 		b.WriteString("```dockerfile\n")
 		b.WriteString("FROM python:3.12-slim\n")
 		b.WriteString("ARG PIPEVINE_BASE=\"\"\n")
 		b.WriteString("# 不传该参数就直连官方源；走缓存：docker build --build-arg PIPEVINE_BASE=http://<本实例 host:port> .\n")
 		b.WriteString("# 挂载地址统一为 $PIPEVINE_BASE/<挂载点>\n")
-		if aptPath != "" {
-			// apt 段：临时选项，只影响本条命令，不改 /etc/apt
-			b.WriteString("# apt：临时配置，-o 选项只影响这两条命令，不改 /etc/apt；不传参数直连官方源\n")
-			b.WriteString("RUN if [ -n \"$PIPEVINE_BASE\" ]; then \\\n")
-			b.WriteString("      echo \"deb ${PIPEVINE_BASE}" + aptPath + " bookworm main\" > /tmp/pv.list && OPTS='-o Dir::Etc::sourcelist=/tmp/pv.list -o Dir::Etc::sourceparts=/dev/null'; \\\n")
-			b.WriteString("    else \\\n")
-			b.WriteString("      OPTS=''; \\\n")
-			b.WriteString("    fi && \\\n")
-			b.WriteString("    apt-get $OPTS update && \\\n")
-			b.WriteString("    apt-get $OPTS install -y --no-install-recommends <deb包>\n")
+		if apt != nil {
+			b.WriteString(aptDockerfileExample(apt))
 		}
-		if pipPath != "" {
+		if pip != nil {
 			// pip 段：临时参数，不落任何全局配置
 			b.WriteString("# pip：临时配置，安装时现给参数，不写全局配置；不传参数直连官方源\n")
 			b.WriteString("RUN if [ -n \"$PIPEVINE_BASE\" ]; then \\\n")
-			fmt.Fprintf(&b, "      PVH=\"${PIPEVINE_BASE#*://}\" && PVH=\"${PVH%%%%/*}\" && PVH=\"${PVH%%%%:*}\" && pip install --index-url \"$PIPEVINE_BASE%s\" --trusted-host \"$PVH\" <pip包>; \\", pipPath)
+			fmt.Fprintf(&b, "      PVH=\"${PIPEVINE_BASE#*://}\" && PVH=\"${PVH%%%%/*}\" && PVH=\"${PVH%%%%:*}\" && pip install --index-url \"$PIPEVINE_BASE%s\" --trusted-host \"$PVH\" <pip包>; \\", pip.Path)
 			b.WriteString("\n")
 			b.WriteString("    else \\\n")
 			b.WriteString("      pip install <pip包>; \\\n")
@@ -211,19 +203,63 @@ func upstreamCell(bases []string) string {
 	return strings.Join(cells, "<br>")
 }
 
-// examplePaths 返回第一个 apt 与第一个 pip 挂载点路径，供 Dockerfile 示例取用。
-func examplePaths(mounts []Mount) (aptPath, pipPath string) {
-	for _, m := range mounts {
-		switch m.Protocol {
+// exampleMounts 返回第一个 apt 与第一个 pip 挂载点，供 Dockerfile 示例取用（入参已排序）。
+func exampleMounts(mounts []Mount) (apt, pip *Mount) {
+	for i := range mounts {
+		switch mounts[i].Protocol {
 		case config.ProtocolApt:
-			if aptPath == "" {
-				aptPath = m.Path
+			if apt == nil {
+				apt = &mounts[i]
 			}
 		case config.ProtocolPip:
-			if pipPath == "" {
-				pipPath = m.Path
+			if pip == nil {
+				pip = &mounts[i]
 			}
 		}
 	}
-	return aptPath, pipPath
+	return apt, pip
+}
+
+// aptDockerfileExample 生成 apt 段：备份源文件 → 替换地址 → update/install → 还原。
+//
+// 换的是源文件里的地址字符串，不是另写一份源：deb822（URIs:）与单行（deb http://）
+// 两种写法都命中，发行版代号与组件保持镜像原样；循环扫 sources.list 与 sources.list.d/
+// 下的全部文件，只有本挂载点上游列出的地址会被替换，其余地址原样留着。
+// 装完还原源文件，代理地址只存在于构建期。sed 表达式由该挂载点的有序上游生成。
+func aptDockerfileExample(m *Mount) string {
+	var b strings.Builder
+	b.WriteString("# apt：只换源文件里的地址（deb822 的 URIs: 与单行 deb 都命中），代号与组件保留镜像原样；装完还原，代理不进镜像\n")
+	b.WriteString("# 其它 apt 挂载点同理：把上表「上游」列的地址换成 ${PIPEVINE_BASE} + 对应挂载点；表里没有的地址原样直连\n")
+	b.WriteString("RUN set -eux; \\\n")
+	b.WriteString("    cp -a /etc/apt/sources.list.d /tmp/apt-sources.d; \\\n")
+	b.WriteString("    if [ -f /etc/apt/sources.list ]; then cp -a /etc/apt/sources.list /tmp/apt-sources.list; fi; \\\n")
+	b.WriteString("    if [ -n \"$PIPEVINE_BASE\" ]; then \\\n")
+	b.WriteString("        for F in /etc/apt/sources.list /etc/apt/sources.list.d/*; do \\\n")
+	b.WriteString("            if [ -f \"$F\" ]; then sed -i \\\n")
+	for _, base := range m.Bases {
+		fmt.Fprintf(&b, "                -e \"s|%s/*|${PIPEVINE_BASE}%s|g\" \\\n",
+			sedLiteral(strings.TrimRight(base, "/")), m.Path)
+	}
+	b.WriteString("                \"$F\"; fi; \\\n")
+	b.WriteString("        done; \\\n")
+	b.WriteString("    fi; \\\n")
+	b.WriteString("    apt-get update; \\\n")
+	b.WriteString("    apt-get install -y --no-install-recommends <deb包>; \\\n")
+	b.WriteString("    rm -rf /var/lib/apt/lists/*; \\\n")
+	b.WriteString("    rm -rf /etc/apt/sources.list.d; mv /tmp/apt-sources.d /etc/apt/sources.list.d; \\\n")
+	b.WriteString("    if [ -f /tmp/apt-sources.list ]; then mv /tmp/apt-sources.list /etc/apt/sources.list; fi\n")
+	return b.String()
+}
+
+// sedLiteral 转义上游地址里的 sed 基本正则特殊字符，保证按字面匹配。
+func sedLiteral(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; c {
+		case '\\', '.', '*', '[', '^', '$', '|':
+			b.WriteByte('\\')
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }

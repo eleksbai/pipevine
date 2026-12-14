@@ -129,6 +129,49 @@ deb http://127.0.0.1:6181/apt/nvidia-cuda-2404/ /
 
 改完 `routes.json` 不必重启：进程每 1 秒重读一次该路径，**连续两次读到同一份内容**才认为写完，然后校验并原子替换路由表——所以没写完的中间态既进不了校验、也不会被误判成配置错误，代价是生效延迟最长两个周期。不做文件监听：watch 描述符会随目录被替换而失效、在 NFS 与单文件 bind mount 上收不到事件，坏了还是静默的，而按路径重读到哪都是同一套行为。`kill -HUP <pid>` 与 `curl -X POST http://127.0.0.1:6181/admin/routes/reload` 是人工立即触发，三条路径走同一个 reload 入口。校验失败保留旧表继续服务，返回并记录错误列表，同时把**当前生效那份**的原始字节吐成进程工作目录下的 `routes.inuse.json`（固定名、覆盖写），供你对照自己改坏的文件。
 
+### Dockerfile 接入示例
+
+同一个 `ARG PIPEVINE_BASE` 当开关：不传（或传空）就整段跳过、直连官方源，传了才走缓存，代理地址只存在于构建期，不进最终镜像。挂载地址统一是 `$PIPEVINE_BASE/<挂载点>`。
+
+```dockerfile
+FROM python:3.12-slim
+ARG PIPEVINE_BASE=""
+# 走缓存：docker build --build-arg PIPEVINE_BASE=http://127.0.0.1:6181 .
+
+# apt：改的是源文件里的地址字符串，不是另写一份源——deb822 的 URIs: 与单行 deb http://
+# 都会命中，发行版代号与组件保留镜像原样，sources.list.d 下的第三方源也一并扫到
+RUN set -eux; \
+    cp -a /etc/apt/sources.list.d /tmp/apt-sources.d; \
+    if [ -f /etc/apt/sources.list ]; then cp -a /etc/apt/sources.list /tmp/apt-sources.list; fi; \
+    if [ -n "$PIPEVINE_BASE" ]; then \
+        for F in /etc/apt/sources.list /etc/apt/sources.list.d/*; do \
+            if [ -f "$F" ]; then sed -i \
+                -e "s|http://deb\.debian\.org/debian/*|${PIPEVINE_BASE}/apt/debian/|g" \
+                -e "s|http://archive\.ubuntu\.com/ubuntu/*|${PIPEVINE_BASE}/apt/ubuntu/|g" \
+                -e "s|http://mirrors\.aliyun\.com/ubuntu/*|${PIPEVINE_BASE}/apt/ubuntu/|g" \
+                -e "s|https://developer\.download\.nvidia\.com/compute/cuda/repos/ubuntu2404/x86_64/*|${PIPEVINE_BASE}/apt/nvidia-cuda-2404/|g" \
+                "$F"; fi; \
+        done; \
+    fi; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends <deb包>; \
+    rm -rf /var/lib/apt/lists/*; \
+    rm -rf /etc/apt/sources.list.d; mv /tmp/apt-sources.d /etc/apt/sources.list.d; \
+    if [ -f /tmp/apt-sources.list ]; then mv /tmp/apt-sources.list /etc/apt/sources.list; fi
+
+# pip：安装时现给参数，不写 /etc/pip.conf；--trusted-host 只要主机名，去掉协议与端口
+RUN if [ -n "$PIPEVINE_BASE" ]; then \
+      PVH="${PIPEVINE_BASE#*://}" && PVH="${PVH%%/*}" && PVH="${PVH%%:*}" && pip install --index-url "$PIPEVINE_BASE/pip/pypi/" --trusted-host "$PVH" <pip包>; \
+    else \
+      pip install <pip包>; \
+    fi
+```
+
+- `sed` 行按上面挂载点表的「上游 → 挂载点」增删即可；**表里没有的地址原样直连**（如 `security.debian.org`、`security.ubuntu.com` 没进 `routes.json`，就不会经本代理）。想覆盖它们，先给对应挂载点补一条上游。
+- 地址末尾的 `/*` 是故意的：源里写 `.../debian` 还是 `.../debian/` 都能匹配，替换结果统一带一个斜杠，不会拼出 `//`。
+- 基础镜像不是 Debian/Ubuntu 系（alpine、distroless 等）时 apt 段整段无用，只留 pip 段。
+- 这段与 `GET /llms.txt` 动态生成给 Agent 的那份同源，但 llms.txt 只列**第一个 apt 挂载点**的上游地址，且按当前 `routes.json` 实时生成；改路由后以 llms.txt 为准，本文这份只作离线参考。
+
 ## 形态与行为
 
 - 单二进制、单进程；**只用 Go 标准库，零第三方依赖**

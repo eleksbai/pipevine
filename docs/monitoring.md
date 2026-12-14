@@ -332,6 +332,7 @@ curl -s 'http://127.0.0.1:6181/admin/api/catalog?mount=/pip/pypi/'
 两者都由当前 `routes.json` 与运行参数动态生成，不内置上游地址：
 
 - `/llms.txt`：Markdown，只写客户端需要的内容：用途、机器可读入口指引（capabilities.txt）、按当前 `routes.json` 生成的挂载点表（含上游与客户端配置命令）、`PIPEVINE_BASE` 开关控制的 Dockerfile 接入示例（pip + apt）、使用提示（直接接入不探测、报错即弃用、`X-Pipevine-Cache`）与一句带过的监控取数；服务端自身的配置与内部机制不写在这里。
+- Dockerfile 示例的 apt 段取排序后第一个 apt 挂载点，写法是「备份源文件 → 替换源地址 → `apt-get update` / `install` → 还原源文件」：改的是源文件里的地址字符串而非另写一份源，deb822（`URIs:`）与单行（`deb http://`）都命中，发行版代号与组件保持镜像原样，代理地址不进最终镜像；`sed` 表达式由该挂载点的有序上游生成（地址末尾写成 `/*`，源里带不带尾斜杠都匹配），其余 apt 挂载点由读者按表格自行增补。pip 段仍是不落全局配置的命令行参数。
 - `/capabilities.txt`：键值行，包含 `service`、`repository`、`api_version`、`mount=...` 列表、`endpoint=...`、缓存头语义（`cache_state_header`，仍是判定四值）、过程态与终态词表（`task_states_process` / `task_states_terminal`）、计数口径（`counter_semantics`）、计数持久化方式与鉴权范围；适合程序解析。
 
 修改挂载点或配额后，两者随 `routes.json` 的自动热重载一起变化（保存即生效，见 `routing.md` 第 7 节），不需要改代码，也不需要重启。
