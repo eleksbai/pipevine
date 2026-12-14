@@ -81,11 +81,12 @@ docker build -t pipevine:latest .
 - 给 arm64 机器打包就 `GOARCH=arm64` 编译，不需要 buildx。
 - 镜像里只带一份 `routes.json` 作默认路由，运行参数写死在镜像的 `ENV`（`PIPEVINE_LISTEN` / `PIPEVINE_CACHE_DIR` / `PIPEVINE_ROUTES` / `PIPEVINE_LOG_LEVEL`），没有配置文件，不挂载也能直接用。改上游要么重新 build，要么把文件挂进来——**挂目录，不要挂单个文件**：bind mount 钉的是挂载那一刻的 inode，而编辑器、`sed -i`、`git checkout`、ansible 都是写临时文件再 `rename` 覆盖，之后容器里那个路径仍然是旧 inode 的旧内容，`stat` 正常、读得出数据、mtime 停住，看不出任何异常。这时 `docker kill -s HUP` 与 `POST /admin/routes/reload` 也救不了——它们只是把那份旧内容重读一遍。挂目录时 rename 落在被钉住的目录 inode 里，容器立刻可见。
 - 缓存目录由镜像内 `PIPEVINE_CACHE_DIR=/data/cache` 给出（绝对路径），正好对应缓存卷；换目录用 `-e PIPEVINE_CACHE_DIR=...`，卷要同步挂到那个路径。
-- 容器内以 root 运行，bind mount 宿主机目录不需要 chown。
+- 容器内以 `pipevine` 用户运行，id 固定 `1000:1000`（`USER pipevine:pipevine` 写死在 Dockerfile，不给 `--build-arg`，要换只能改文件重新 build）。`/app` 与 `/data/cache` 已 chown 给它——前者要能写 `routes.inuse.json`（热重载拒绝坏配置时留证据），后者是缓存卷。命名卷与匿名卷继承镜像里这份属主，bind mount 则只看宿主目录本身：目录不是 1000:1000 可写时，进程在创建缓存分区那一步就退出（`create cache dir /data/cache/pip/pypi: permission denied`），不会带着写不了的目录对外服务。
 - 换运行参数一律 `-e PIPEVINE_*`（改这些值要重启容器）；换路由文件用 `-e PIPEVINE_ROUTES=/data/routes.json` 配合 `-v`；同名 flag 仍可作为一次性覆盖追加在镜像名之后（`ENTRYPOINT` 无 `CMD`，如 `pipevine:latest -listen :6181`）。回源要走宿主机代理时用 `-e PIPEVINE_PROXY=http://host.docker.internal:7897`（Linux 下把 `host.docker.internal` 换成宿主机网桥地址，或加 `--network host`）。
 - 日志走 stdout（json-file 限 20MB × 3），`docker logs -f pipevine` 查看；管道/文件输出不带颜色，只有 `docker run -it` 直连终端时 WARN 黄 / ERROR 红。
 - 镜像内定义 HEALTHCHECK（wget 打 `127.0.0.1:6181/` 监控页，30s 一次），`docker ps` 能看到 healthy；改了 `PIPEVINE_LISTEN` 端口要同步改它。
 - 镜像只装 `ca-certificates`，没有 tzdata：容器内日志时间戳是 UTC，要北京时间就自己加 `TZ` 并装 `tzdata`。
+- 构建期代理写死在 Dockerfile 的 `ARG PROXY`（当前 `http://192.168.1.47:7897`），只给 `apk add` 拉 `ca-certificates` 用：不写进 `ENV`，容器运行时不继承，回源是否走代理仍只看 `-e PIPEVINE_PROXY`。换地址 `docker build --build-arg PROXY=http://...`，不需要代理就删掉那两行。
 - 基础镜像写死在 Dockerfile 里（单阶段 `alpine:3.24`，容器里不含 go 工具链），不提供 `--build-arg`；拉不到 docker.io 时先从 mirror 拉再 `docker tag <mirror>/library/alpine:3.24 alpine:3.24`，或直接改那行 `FROM` 的前缀。
 
 ## 监控后台
