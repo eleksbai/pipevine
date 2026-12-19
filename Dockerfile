@@ -26,5 +26,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
 USER pipevine:pipevine
 ENTRYPOINT ["/usr/local/bin/pipevine"]
 
-# docker run -d -p 6181:6181 -v pipevine-cache:/data/cache pipevine:latest
+# docker run -d --name pipevine --restart unless-stopped -p 6181:6181 -v pipevine-cache:/data/cache pipevine:latest
 # bind mount 宿主目录时该目录要 1000:1000 可写：chown 1000:1000 /srv/pipevine-cache

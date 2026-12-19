@@ -67,6 +67,8 @@ docker run -d --name pipevine -p 6181:6181 \
   pipevine:latest
 ```
 
+仓库根的 [docker-compose.yaml](docker-compose.yaml) 是 compose 写法：缓存同样是命名卷，但**不挂 `./conf`**，路由用镜像内置那份 `/app/routes.json`（要热更新就照上面的命令挂目录）。用 compose 部署就 `docker compose up -d`；换端口、加 `PIPEVINE_*` 都只改那个文件。
+
 不用脚本时的等价两步：
 
 ```bash
@@ -75,6 +77,7 @@ docker build -t pipevine:latest .
 ```
 
 - `./build.sh` 默认打两个 tag：`pipevine:当天日期`（如 `pipevine:2026.12.08`）与 `pipevine:latest`；传参 `./build.sh <tag>` 就打指定 tag + `pipevine:latest`。它先调 `./run.sh build` 再 `docker build`。
+- 推远端用开关，可叠加：`--push-acr` 推 `crpi-xv8589d4arr9fcmd.cn-guangzhou.personal.cr.aliyuncs.com/eb_public/pipevine`，`--push-dockerhub` 推 `docker.io/eleksbai/pipevine`。上的是本地这批 tag（日期 + latest，逐个 `docker tag` 再 `docker push`）；脚本不预先检查登录，没登录时由 `docker push` 报错退出。
 
 - 先有 `./pipevine`：`docker build` 只是把它和一份默认 `routes.json` 打进 alpine，忘了编译会 COPY 失败。
 - 必须静态链接：`./run.sh build` 已带 `CGO_ENABLED=0`；手工 `go build` 时别漏，否则编出动态链接 glibc 的版本，进 alpine 会报 `no such file or directory`。
