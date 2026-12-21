@@ -1,4 +1,4 @@
-// 配置错误集合：两类配置（环境变量与 routes.json）共用一套「一次报完全部错误」的机制。
+// 配置错误集合：两类配置（环境变量与 config.json）共用一套「一次报完全部错误」的机制。
 package config
 
 import (
@@ -9,9 +9,9 @@ import (
 
 // Issue 是一条配置校验错误。
 //
-// Source 是配置来源（"env" 或路由文件名），Pointer 定位到具体项：
+// Source 是配置来源（"env" 或配置文件名），Pointer 定位到具体项：
 // 环境变量层是变量名（PIPEVINE_METADATA_TTL，被 flag 覆盖时写成 -listen / PIPEVINE_LISTEN），
-// 路由文件是字段路径（mounts[1].upstreams[0].url，Go 切片风格，非 RFC 6901）。
+// 配置文件是字段路径（routes.mounts[1].upstreams[0].url、proxy，Go 切片风格，非 RFC 6901）。
 type Issue struct {
 	Source  string
 	Pointer string

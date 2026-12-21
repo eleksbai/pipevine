@@ -41,6 +41,7 @@ try {
     --warn-soft: rgba(180, 83, 9, 0.10);
     --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.06);
     --shadow-md: 0 4px 16px rgba(16, 24, 40, 0.10);
+    --scrim: rgba(16, 24, 40, 0.34);
     --radius: 10px;
     --radius-sm: 7px;
     --topbar-h: 64px;
@@ -71,6 +72,7 @@ try {
     --warn-soft: rgba(251, 191, 36, 0.12);
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.4);
     --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.45);
+    --scrim: rgba(0, 0, 0, 0.62);
     color-scheme: dark;
   }
   * { box-sizing: border-box; }
@@ -511,6 +513,91 @@ try {
   }
   @keyframes toast-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 
+  /* ------------------------------------------------ settings modal
+     层级纪律：顶栏 30 < 浮层 40 < 弹窗 90 < toast 100——保存结果要能浮在弹窗之上。
+     不复用 .cell-pop：它锚定在触发元素上、且绑了 scroll/resize 关闭，编辑器一滚就没；
+     max-content / 720px / 62vh 也是为提示框设的上限，改这三条等于重写一遍。 */
+  .modal-scrim {
+    position: fixed; inset: 0; z-index: 90;
+    display: grid; place-items: center;
+    padding: 12px;
+    background: var(--scrim);
+  }
+  .settings {
+    width: min(900px, calc(100vw - 24px));
+    max-height: min(86vh, 920px);
+    display: flex; flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--panel);
+    box-shadow: var(--shadow-md);
+    overflow: hidden;
+  }
+  .settings-head {
+    display: flex; align-items: center; gap: 10px;
+    padding: 13px 16px;
+    border-bottom: 1px solid var(--border);
+  }
+  .settings-head h2 { margin: 0; font-size: 16px; font-weight: 650; }
+  .settings-head .spacer { flex: 1; }
+  .settings-body {
+    flex: 1 1 auto; min-height: 0; overflow: auto;
+    display: grid; gap: 12px;
+    padding: 14px 16px;
+  }
+  .settings-foot {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 11px 16px;
+    border-top: 1px solid var(--border);
+    background: var(--bg-soft);
+  }
+  .settings-foot .spacer { flex: 1; }
+  .cfg-live { color: var(--text-faint); font: 11.5px/1.6 var(--mono); word-break: break-all; }
+  .cfg-live b { color: var(--text-mute); font-weight: 600; }
+  .cfg-live.warn { color: var(--warn); }
+  .cfg-note { color: var(--text-faint); font-size: 11.5px; line-height: 1.6; }
+  .cfg-group { display: grid; gap: 8px; }
+  .cfg-group > h3 {
+    margin: 0; color: var(--text-mute); font-size: 12px; font-weight: 600;
+    display: flex; align-items: center; gap: 7px;
+  }
+  .cfg-mount {
+    display: grid; gap: 8px;
+    padding: 10px 11px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg-soft);
+  }
+  .cfg-row { display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap; }
+  .fld { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  .fld > span { color: var(--text-faint); font-size: 11.5px; }
+  .fld.grow { flex: 1 1 220px; }
+  .fld.w100 { flex: 0 0 92px; }
+  .fld.w150 { flex: 0 0 150px; }
+  .fld input, .fld select {
+    height: 30px;
+    padding: 0 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    background: var(--panel);
+    color: var(--text);
+    font: 12.5px/1 var(--mono);
+    min-width: 0;
+  }
+  .fld input:focus, .fld select:focus { outline: none; border-color: var(--accent); }
+  .fld input.bad, .fld select.bad { border-color: var(--danger); background: var(--danger-soft); }
+  .fld.check { flex-direction: row; align-items: center; gap: 5px; }
+  .fld.check input { width: 15px; height: 15px; }
+  .cfg-ups { display: grid; gap: 6px; padding-left: 10px; border-left: 2px solid var(--border); }
+  .cfg-result { display: grid; gap: 3px; font: 12px/1.65 var(--mono); word-break: break-all; white-space: pre-wrap; }
+  .cfg-result:empty { display: none; }
+  .cfg-result.ok { padding: 8px 10px; border-radius: 7px; background: var(--success-soft); color: var(--success); }
+  .cfg-result.bad { padding: 8px 10px; border-radius: 7px; background: var(--danger-soft); color: var(--danger); }
+  .cfg-del { color: var(--text-faint); }
+  .cfg-del:hover { color: var(--danger); background: var(--danger-soft); }
+  .cfg-tiny { flex: none; }
+  .cfg-err { color: var(--danger); }
+
   @media (min-width: 1280px) and (min-height: 820px) {
     html, body { height: 100%; }
     body { overflow: hidden; }
@@ -619,6 +706,9 @@ try {
     .topbar-right { gap: 2px; }
     .icon-btn { width: 32px; height: 32px; }
     .btn.small { height: 28px; padding: 0 8px; font-size: 12px; }
+    .modal-scrim { padding: 8px; }
+    .settings-head, .settings-foot { padding: 10px 12px; }
+    .settings-body { padding: 12px; }
   }
 </style>
 </head>
@@ -637,10 +727,16 @@ try {
   </a>
   <div class="topbar-mid">
     <span id="status" class="badge badge-mute"><span class="dot"></span>连接中</span>
-    <span class="top-meta">只读</span>
+    <span class="top-meta">实时</span>
   </div>
   <div class="topbar-right">
     <button id="pause" class="btn small ghost" type="button">暂停刷新</button>
+    <button id="settings" class="icon-btn" type="button" title="设置：编辑 config.json（路由与回源代理）" aria-label="设置：编辑 config.json（路由与回源代理）">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="12" cy="12" r="3"></circle>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+      </svg>
+    </button>
     <button id="theme" class="icon-btn" type="button" title="颜色模式：跟随系统 / 浅色 / 深色，点击循环" aria-label="颜色模式：跟随系统 / 浅色 / 深色，点击循环">
       <svg class="theme-icon icon-auto" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="9"></circle>
@@ -761,7 +857,7 @@ try {
   </div>
 
   <footer class="foot">
-    <span>无鉴权 · 只读监控</span>
+    <span>无鉴权 · 实时数据，配置可在线编辑</span>
     <span>占用由 du -sk 统计 · 最近任务仅存内存，重启清空</span>
     <span class="spacer"></span>
     <a href="https://github.com/eleksbai/pipevine" target="_blank" rel="noreferrer">GitHub</a>
@@ -792,6 +888,11 @@ try {
     taskNodes: new Map(),
     chipSig: null,
     chipButtons: new Map(),
+    settingsShell: null,
+    settingsOpen: false,
+    settingsReady: false,
+    settingsDirty: false,
+    settingsLive: null,
   };
 
   function $(id) { return document.getElementById(id); }
@@ -958,6 +1059,24 @@ try {
     return resp.json();
   }
 
+  // 写接口专用：失败时响应体是 text/plain 的全部原因，必须原文交给调用方展示与定位，
+  // 不能像 getJSON 那样折成「状态码 + 摘要」。
+  async function sendJSON(url, method, payload) {
+    var resp = await fetch(url, {
+      method: method,
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+      body: payload,
+    });
+    var text = await resp.text();
+    if (!resp.ok) {
+      var err = new Error((text || (resp.status + ' ' + resp.statusText)).trim());
+      err.status = resp.status;
+      throw err;
+    }
+    return JSON.parse(text);
+  }
+
   /* -------------------------------------------------- theme / agent */
   var THEME_MODES = ['auto', 'light', 'dark'];
   var THEME_NAMES = { auto: '跟随系统', light: '浅色', dark: '深色' };
@@ -999,18 +1118,450 @@ try {
     darkScheme.addEventListener('change', function () { mode = applyTheme(); });
   }
   function initAgent() {
-    // 协议取自页面每秒轮询的 overview（即当前生效的 routes.json），复制时不另发请求。
+    // 协议取自页面每秒轮询的 overview（即当前生效的 config.json），复制时不另发请求。
     wireCopy($('copy-root'), function () {
       var seen = {}, caps = [];
       (state.agentMounts || []).forEach(function (p) {
         if (p && !seen[p]) { seen[p] = 1; caps.push(p); }
       });
       if (!caps.length) {
-        toast('还没有任何挂载点：请先在 routes.json 配置路由（保存后自动热重载），再复制接入信息');
+        toast('还没有任何挂载点：请先在设置面板里配置路由（保存即生效），再复制接入信息');
         return null; // 不复制半句没把握的文案
       }
       return 'Pipevine 包缓存代理，支持 ' + caps.join('、') + '：命中走本地缓存，失败自动回源，配置指引：' + location.origin + '/llms.txt';
     });
+  }
+
+  /* -------------------------------------------------- settings */
+  var PROTOCOLS = ['pip', 'apt'];
+
+  function rowsOf(box) {
+    return Array.prototype.slice.call(box.children);
+  }
+
+  function labelledField(label, cls, kind) {
+    var box = el('label', 'fld' + (cls ? ' ' + cls : ''));
+    box.appendChild(el('span', null, label));
+    var input = el(kind === 'select' ? 'select' : 'input');
+    if (kind !== 'select') input.type = kind || 'text';
+    box.appendChild(input);
+    return input;
+  }
+
+  function bareField(cls, placeholder, aria) {
+    var box = el('label', 'fld' + (cls ? ' ' + cls : ''));
+    var input = el('input');
+    input.type = 'text';
+    input.placeholder = placeholder;
+    input.title = aria;
+    input.setAttribute('aria-label', aria);
+    box.appendChild(input);
+    return input;
+  }
+
+  function checkField(label) {
+    var box = el('label', 'fld check');
+    var input = el('input');
+    input.type = 'checkbox';
+    box.appendChild(input);
+    box.appendChild(el('span', null, label));
+    return { box: box, input: input };
+  }
+
+  function tinyButton(text, title, onClick) {
+    var btn = el('button', 'copy-btn icon-btn cfg-tiny', text);
+    btn.type = 'button';
+    btn.title = title;
+    btn.setAttribute('aria-label', title);
+    btn.addEventListener('click', onClick);
+    return btn;
+  }
+
+  function settingsShell() {
+    if (state.settingsShell) return state.settingsShell;
+
+    var scrim = el('div', 'modal-scrim');
+    scrim.hidden = true;
+    var box = el('section', 'settings');
+    box.setAttribute('role', 'dialog');
+    box.setAttribute('aria-modal', 'true');
+    box.setAttribute('aria-label', '编辑 config.json');
+    scrim.appendChild(box);
+
+    var head = el('div', 'settings-head');
+    head.appendChild(el('h2', null, '设置 · config.json'));
+    head.appendChild(el('span', 'spacer'));
+    var close = tinyButton('×', '关闭', closeSettings);
+    close.classList.add('cfg-del');
+    head.appendChild(close);
+    box.appendChild(head);
+
+    var body = el('div', 'settings-body');
+    var live = el('div', 'cfg-live');
+    var note = el('div', 'cfg-note',
+      '保存会整份重写这个文件：手写的未识别键不会保留。表单初值取自当前生效那份，不是磁盘那份。');
+    body.appendChild(live);
+    body.appendChild(note);
+
+    var proxy = bareField('grow', 'http://127.0.0.1:7897', '回源代理');
+    var proxyBox = el('div', 'cfg-group');
+    var proxyHead = el('div', 'cfg-row');
+    proxyHead.appendChild(proxy);
+    proxyBox.appendChild(el('h3', null, '回源代理'));
+    proxyBox.appendChild(proxyHead);
+    proxyBox.appendChild(el('div', 'cfg-note', '留空 = 直连（不写 proxy 键）。只接受 http://[user:pass@]host:port 与 https 同形，不接受 socks5。'));
+    body.appendChild(proxyBox);
+
+    var mountsGroup = el('div', 'cfg-group');
+    var mountsBox = el('div', 'cfg-group');
+    var mountCount = el('h3', null, '挂载点');
+    mountsGroup.appendChild(mountCount);
+    mountsGroup.appendChild(mountsBox);
+    body.appendChild(mountsGroup);
+    var addMount = el('button', 'btn small ghost', '+ 添加挂载点');
+    addMount.type = 'button';
+    addMount.addEventListener('click', function () {
+      buildMountRow({ protocol: 'pip', mount: '', upstreams: [{ name: '', url: '' }] });
+      markDirty();
+      renderSettings();
+    });
+    body.appendChild(addMount);
+
+    var result = el('div', 'cfg-result');
+    body.appendChild(result);
+    box.appendChild(body);
+
+    var foot = el('div', 'settings-foot');
+    var factoryBtn = el('button', 'btn small ghost', '加载默认配置');
+    factoryBtn.type = 'button';
+    factoryBtn.addEventListener('click', loadFactoryConfig);
+    var saveBtn = el('button', 'btn small primary', '保存并生效');
+    saveBtn.type = 'button';
+    saveBtn.disabled = true;
+    saveBtn.addEventListener('click', saveConfigDoc);
+    foot.appendChild(el('span', 'cfg-note', '保存即写盘并立刻生效；主备顺序、冷却窗口按新配置重建。'));
+    foot.appendChild(el('span', 'spacer'));
+    foot.appendChild(factoryBtn);
+    foot.appendChild(saveBtn);
+    box.appendChild(foot);
+
+    // 一次改动都不用单独挂监听：整个表单的输入统一冒泡到这里。
+    body.addEventListener('input', markDirty);
+    body.addEventListener('change', markDirty);
+    scrim.addEventListener('click', function (e) {
+      if (e.target === scrim) closeSettings();
+    });
+
+    document.body.appendChild(scrim);
+    state.settingsShell = {
+      scrim: scrim, box: box, live: live, mountsBox: mountsBox, mountCount: mountCount,
+      proxy: proxy, result: result, save: saveBtn,
+    };
+    return state.settingsShell;
+  }
+
+  function buildMountRow(m) {
+    var shell = settingsShell();
+    var card = el('div', 'cfg-mount');
+    var cfg = {};
+    card.cfg = cfg;
+
+    var top = el('div', 'cfg-row');
+    cfg.proto = labelledField('协议', 'w100', 'select');
+    PROTOCOLS.forEach(function (p) {
+      var op = el('option', null, p);
+      op.value = p;
+      cfg.proto.appendChild(op);
+    });
+    cfg.proto.value = m.protocol === 'apt' ? 'apt' : 'pip';
+    cfg.path = bareField('grow', '/pip/pypi/', '挂载路径');
+    cfg.path.value = m.mount || '';
+    cfg.path.spellcheck = false;
+    top.appendChild(cfg.proto.parentNode);
+    top.appendChild(cfg.path.parentNode);
+    top.appendChild(tinyButton('×', '删除该挂载点', function () {
+      card.remove();
+      markDirty();
+      renderSettings();
+    }));
+    card.appendChild(top);
+
+    cfg.upsBox = el('div', 'cfg-ups');
+    card.appendChild(cfg.upsBox);
+    (m.upstreams || []).forEach(function (u) { addUpstreamRow(card, u); });
+    if (!(m.upstreams || []).length) addUpstreamRow(card, { name: '', url: '' });
+
+    var addUp = el('button', 'btn small ghost', '+ 添加上游');
+    addUp.type = 'button';
+    addUp.addEventListener('click', function () {
+      addUpstreamRow(card, { name: '', url: '' });
+      markDirty();
+    });
+    card.appendChild(addUp);
+
+    var opts = el('div', 'cfg-row');
+    cfg.ttl = bareField('w100', '90s', '索引页 TTL');
+    cfg.ttl.value = m.index_ttl || '';
+    cfg.quota = bareField('w150', '0', '配额字节');
+    cfg.quota.value = m.quota_bytes ? String(m.quota_bytes) : '';
+    cfg.stale = checkField('过期回退').input;
+    cfg.stale.checked = !!m.stale_on_error;
+    cfg.fallback = checkField('未命中回退').input;
+    cfg.fallback.checked = !!m.fallback_on_not_found;
+    [[cfg.ttl, '索引页 TTL'], [cfg.quota, '配额字节']].forEach(function (pair) {
+      var wrap = pair[0].parentNode;
+      wrap.insertBefore(el('span', null, pair[1]), pair[0]);
+    });
+    opts.appendChild(cfg.ttl.parentNode);
+    opts.appendChild(cfg.stale.parentNode);
+    opts.appendChild(cfg.fallback.parentNode);
+    opts.appendChild(cfg.quota.parentNode);
+    card.appendChild(opts);
+
+    shell.mountsBox.appendChild(card);
+    return card;
+  }
+
+  function addUpstreamRow(card, u) {
+    var cfg = card.cfg;
+    var row = el('div', 'cfg-row');
+    row.cfg = {
+      name: bareField('w150', 'tuna', '上游名称'),
+      url: bareField('grow', 'https://pypi.tuna.tsinghua.edu.cn/simple/', '上游地址'),
+    };
+    row.cfg.name.value = u.name || '';
+    row.cfg.url.value = u.url || '';
+    row.cfg.name.spellcheck = false;
+    row.cfg.url.spellcheck = false;
+    row.appendChild(row.cfg.name.parentNode);
+    row.appendChild(row.cfg.url.parentNode);
+    row.appendChild(tinyButton('↑', '上移（主上游在前）', function () { moveUpstreamRow(row, -1); }));
+    row.appendChild(tinyButton('↓', '下移', function () { moveUpstreamRow(row, 1); }));
+    row.appendChild(tinyButton('×', '删除该上游', function () {
+      row.remove();
+      markDirty();
+    }));
+    cfg.upsBox.appendChild(row);
+  }
+
+  // 顺序就是主备优先级，必须给排序；挂载点之间按最长前缀匹配，顺序无语义，所以不给排序。
+  function moveUpstreamRow(row, delta) {
+    var box = row.parentNode;
+    var rows = rowsOf(box);
+    var i = rows.indexOf(row);
+    var j = i + delta;
+    if (j < 0 || j >= rows.length) return;
+    if (delta < 0) box.insertBefore(row, rows[j]);
+    else box.insertBefore(row, rows[j].nextSibling);
+    markDirty();
+  }
+
+  function readMountRow(card) {
+    var cfg = card.cfg;
+    var m = {
+      protocol: cfg.proto.value,
+      mount: cfg.path.value.trim(),
+      upstreams: rowsOf(cfg.upsBox).map(function (row) {
+        return { name: row.cfg.name.value.trim(), url: row.cfg.url.value.trim() };
+      }),
+    };
+    var ttl = cfg.ttl.value.trim();
+    if (ttl) m.index_ttl = ttl;
+    if (cfg.stale.checked) m.stale_on_error = true;
+    if (cfg.fallback.checked) m.fallback_on_not_found = true;
+    var quota = cfg.quota.value.trim();
+    if (quota !== '') {
+      // 非整数的写法原样交出去，让服务端的定位错误说话；Number() 会把「2MB」变成 null，那是静默改值。
+      m.quota_bytes = /^-?\d+$/.test(quota) ? Number(quota) : quota;
+    }
+    return m;
+  }
+
+  function buildConfigText() {
+    var shell = settingsShell();
+    var doc = { routes: { mounts: rowsOf(shell.mountsBox).map(readMountRow) } };
+    var proxy = shell.proxy.value.trim();
+    if (proxy) doc.proxy = proxy;
+    return JSON.stringify(doc, null, 2) + '\n';
+  }
+
+  function fillForm(text) {
+    var shell = settingsShell();
+    var doc;
+    try {
+      doc = JSON.parse(text);
+    } catch (e) {
+      setReady(false);
+      showResult('bad', '配置内容不是合法 JSON，未载入表单：' + e.message);
+      return;
+    }
+    var mounts = doc && doc.routes && doc.routes.mounts;
+    if (!Array.isArray(mounts)) {
+      setReady(false);
+      showResult('bad', '配置里没有 routes.mounts 数组，未载入表单（保存会整份覆写，不敢拿半懂的内容去写）');
+      return;
+    }
+    shell.mountsBox.textContent = '';
+    mounts.forEach(function (m) { buildMountRow(m); });
+    setProxyField(doc.proxy);
+    clearResult();
+    markBad([]);
+    state.settingsDirty = false;
+    setReady(true);
+    renderSettings();
+  }
+
+  // 代理只能来自文件原文：overview 里的 config.proxy 是脱敏串（密码写成 ******），
+  // 拿它填表单会把密码存坏。
+  function setProxyField(value) {
+    settingsShell().proxy.value = typeof value === 'string' ? value : '';
+  }
+
+  function openSettings() {
+    state.settingsOpen = true;
+    settingsShell().scrim.hidden = false;
+    renderSettings();
+    getJSON('/admin/config').then(function (doc) { fillForm(doc.content); }).catch(function (e) {
+      setReady(false);
+      showResult('bad', '读取当前生效配置失败：' + e.message);
+    });
+  }
+
+  // 有未保存的改动时第一次点关闭只提示，第二次才放弃：整份覆写意味着关掉就找不回编辑中的内容。
+  function closeSettings() {
+    if (state.settingsDirty) {
+      toast('有未保存的改动，再点一次关闭即放弃');
+      state.settingsDirty = false;
+      return;
+    }
+    state.settingsOpen = false;
+    settingsShell().scrim.hidden = true;
+  }
+
+  async function loadFactoryConfig() {
+    try {
+      var doc = await getJSON('/admin/config/default');
+      fillForm(doc.content);
+      // 出厂那份与磁盘那份不同，表单此刻是「未保存的改动」：不置脏就关掉即静默丢掉。
+      markDirty();
+      showResult('ok', '已填入出厂配置（' + doc.path + '），尚未保存');
+    } catch (e) {
+      showResult('bad', '读取出厂配置失败：' + e.message);
+    }
+  }
+
+  async function saveConfigDoc() {
+    var shell = settingsShell();
+    var text = buildConfigText();
+    shell.save.disabled = true;
+    try {
+      var res = await sendJSON('/admin/config', 'PUT', JSON.stringify({ content: text }));
+      state.settingsDirty = false;
+      markBad([]);
+      showResult('ok', '保存成功 · 已生效：' + res.path + ' · ' + res.mounts + ' 个挂载点 · 回源 ' + res.proxy);
+      loadOverview();
+    } catch (e) {
+      showResult('bad', '保存失败：' + e.message);
+      markBad(pointersOf(e.message));
+    } finally {
+      shell.save.disabled = !state.settingsReady;
+    }
+  }
+
+  // 服务端一次报完全部错误，定位串形如 <文件名>: routes.mounts[0].mount: …
+  // 文件名不写死：运行那份可以挂成任何名字（config-46181.json），指针与它无关。
+  function pointersOf(text) {
+    var out = [];
+    String(text).split('\n').forEach(function (line) {
+      var m = /^[^:]+: ([^:]+): /.exec(line);
+      if (m) out.push(m[1]);
+    });
+    return out;
+  }
+
+  function markBad(pointers) {
+    var shell = state.settingsShell;
+    if (!shell) return;
+    rowsOf(shell.mountsBox).forEach(function (card) {
+      rowsOf(card.cfg.upsBox).forEach(function (row) {
+        row.cfg.name.classList.remove('bad');
+        row.cfg.url.classList.remove('bad');
+      });
+      [card.cfg.proto, card.cfg.path, card.cfg.ttl, card.cfg.quota, card.cfg.stale, card.cfg.fallback]
+        .forEach(function (n) { n.classList.remove('bad'); });
+    });
+    shell.proxy.classList.remove('bad');
+    var cards = rowsOf(shell.mountsBox);
+    pointers.forEach(function (p) {
+      if (p === 'proxy') { shell.proxy.classList.add('bad'); return; }
+      var m = /^routes\.mounts\[(\d+)\](?:\.upstreams\[(\d+)\])?\.(.+)$/.exec(p);
+      if (!m) return;
+      var card = cards[Number(m[1])];
+      if (!card) return;
+      var target;
+      if (m[2] !== undefined) {
+        var row = rowsOf(card.cfg.upsBox)[Number(m[2])];
+        target = row && (m[3] === 'name' ? row.cfg.name : m[3] === 'url' ? row.cfg.url : null);
+      } else {
+        target = {
+          mount: card.cfg.path, protocol: card.cfg.proto, index_ttl: card.cfg.ttl,
+          quota_bytes: card.cfg.quota, stale_on_error: card.cfg.stale,
+          fallback_on_not_found: card.cfg.fallback,
+        }[m[3]];
+      }
+      if (target) target.classList.add('bad');
+    });
+  }
+
+  function markDirty() { state.settingsDirty = true; }
+  function setReady(ready) {
+    state.settingsReady = ready;
+    settingsShell().save.disabled = !ready;
+  }
+  function showResult(kind, text) {
+    var shell = settingsShell();
+    shell.result.className = 'cfg-result ' + (kind === 'ok' ? 'ok' : 'bad');
+    shell.result.textContent = text;
+  }
+  function clearResult() {
+    var shell = settingsShell();
+    shell.result.className = 'cfg-result';
+    shell.result.textContent = '';
+  }
+
+  // 只重写「生效中」那一段与计数：编辑器内容不在轮询路径里写，
+  // 否则每秒一次的轮询会盖掉用户正在敲的表单。
+  function renderSettings() {
+    var shell = state.settingsShell;
+    if (!shell) return;
+    var c = state.settingsLive || {};
+    var n = rowsOf(shell.mountsBox).length;
+    shell.mountCount.textContent = '挂载点（表单 ' + n + (c.mount_count !== undefined ? ' · 生效 ' + c.mount_count : '') + '）';
+    shell.live.textContent = '';
+    function line(text, cls) {
+      shell.live.appendChild(el('div', cls, text));
+    }
+    line('生效中 ' + fmtDateTime(c.loaded_at) + ' · ' + String(c.sha256 || '—').slice(0, 12) +
+      ' · ' + (c.mount_count === undefined ? '—' : c.mount_count) + ' 个挂载点 · 回源 ' + (c.proxy || '—'));
+    line('文件 ' + (c.path || '—') + ' · 每 ' + (c.poll_interval || '—') + ' 检查一次内容，连续两次一致才采纳');
+    if (c.last_error) {
+      shell.live.classList.add('warn');
+      line('最近一次被拒绝，仍在用旧表：' + c.last_error +
+        (c.last_dump ? '\n当前生效那份已吐出：' + c.last_dump + '（共拒绝 ' + c.dumps + ' 次）' : ''), 'cfg-err');
+    } else {
+      shell.live.classList.remove('warn');
+    }
+    if (c.path && c.factory_path && normPath(c.path) === normPath(c.factory_path)) {
+      line('运行文件就是出厂文件本身：容器重建会丢失这里的改动');
+    }
+  }
+
+  function normPath(p) {
+    return String(p).replace(/^\.\//, '');
+  }
+
+  function initSettings() {
+    $('settings').addEventListener('click', openSettings);
   }
 
   /* -------------------------------------------------- overview */
@@ -1055,17 +1606,19 @@ try {
     $('k-tasks').textContent = (t.client_tasks || 0) + ' / ' + (t.download_tasks || 0);
     $('k-tasks-sub').textContent = '下行 ' + fmtRate(t.client_rate) + ' · 回源 ' + fmtRate(t.download_rate);
 
-    // 路由状态并进页头：生效时间、被拒绝的原因与「当前生效配置」证据位置。
-    var r = d.routes || {};
+    // 配置状态并进页头：生效时间、被拒绝的原因与「当前生效配置」证据位置。
+    var r = d.config || {};
     var meta = $('meta');
     meta.textContent = '监听 ' + d.listen + ' · 已运行 ' + fmtDuration(d.uptime_seconds) +
       ' · 更新于 ' + fmtTime(d.now) + ' · 缓存根 ' + d.cache_dir +
-      (r.path ? ' · 路由 ' + r.path + ' 生效 ' + fmtTime(r.loaded_at) : '');
+      (r.path ? ' · 配置 ' + r.path + ' 生效 ' + fmtTime(r.loaded_at) : '');
     meta.classList.toggle('warn', !!r.last_error);
     meta.title = r.last_error
-      ? '最近一次路由被拒绝，仍在用旧表：' + r.last_error +
+      ? '最近一次配置被拒绝，仍在用旧表：' + r.last_error +
         '\n当前生效配置已吐出：' + (r.last_dump || '（无）') + '（共拒绝 ' + r.dumps + ' 次）'
-      : '路由文件 ' + (r.sha256 || '—') + '\n每 ' + (r.poll_interval || '—') + ' 检查一次内容，连续两次一致才生效';
+      : '配置文件 ' + (r.sha256 || '—') + '\n每 ' + (r.poll_interval || '—') + ' 检查一次内容，连续两次一致才生效';
+    state.settingsLive = d.config;
+    if (state.settingsOpen) renderSettings();
 
     renderMounts(mounts);
     renderChips(mounts);
@@ -1200,7 +1753,9 @@ try {
     closeMountPop();
   });
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape') closeMountPop();
+    if (e.key !== 'Escape') return;
+    if (state.settingsOpen) { closeSettings(); return; }
+    closeMountPop();
   });
   window.addEventListener('scroll', closeMountPop, true);
   window.addEventListener('resize', closeMountPop);
@@ -1306,8 +1861,8 @@ try {
         examples.forEach(function (item) { box.appendChild(exampleBlock(item)); });
         pop.appendChild(box);
         pop.appendChild(el('div', 'pop-note', '缓存目录 ' + m.dir +
-          '。挂载点映射写在 routes.json，改完自动校验并热重载；校验不过则保留旧表，' +
-          '并把当前生效的那份吐成 routes.inuse.json 供对照。也可 POST /admin/routes/reload 或 kill -HUP <pid> 立即触发。'));
+          '。挂载点映射写在 config.json 的 routes 板块，也可用顶栏「设置」在线编辑；校验不过则保留旧表，' +
+          '并把当前生效的那份吐成 config.inuse.json 供对照。也可 POST /admin/config/reload 或 kill -HUP <pid> 立即触发。'));
       }, 'top-left');
     });
     tr.appendChild(actionCell(infoBtn));
@@ -1714,6 +2269,7 @@ try {
   });
 
   initAgent();
+  initSettings();
   renderChips([]);
   loadOverview();
   loadPackages(true).finally(schedulePackages);

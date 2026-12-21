@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -39,13 +40,13 @@ type Server struct {
 	slow  int64 // 访问日志慢阈值：带宽 × 2s
 
 	// routes 是可原子替换的路由表：热重载换新快照，在途请求继续用旧快照。
-	routes     atomic.Pointer[[]route]
-	routesPath string
-	reloadMu   sync.Mutex
+	routes   atomic.Pointer[[]route]
+	cfgPath  string
+	reloadMu sync.Mutex
 
-	// loaded 是最后一次成功生效的路由文件（原始字节），status 是它的监控视图。
-	loaded atomic.Pointer[loadedRoutes]
-	status atomic.Pointer[routesStatus]
+	// loaded 是最后一次成功生效的配置（原始字节），status 是它的监控视图。
+	loaded atomic.Pointer[loadedConfig]
+	status atomic.Pointer[configStatus]
 
 	tracker *stats.Tracker
 	admin   *admin.Handler
@@ -55,11 +56,11 @@ type Server struct {
 	cancel context.CancelFunc
 }
 
-// New 按运行参数与挂载点装配数据面。
+// New 按运行参数与 config.json 的解析结果装配数据面。
 //
-// 挂载点由调用方从 config.Load 拿到：它是 routes.json 的解析结果，会随热重载替换，
+// 挂载点与回源代理都来自 f：它是可热更新那份配置文件的内容，会随热重载替换，
 // 不存在 Config 里（Config 是启动即冻结的运行参数）。
-func New(cfg *config.Config, mounts []config.Mount, log *slog.Logger) (*Server, error) {
+func New(cfg *config.Config, f *config.File, log *slog.Logger) (*Server, error) {
 	store, err := cache.Open(cfg.CacheDir, log)
 	if err != nil {
 		return nil, err
@@ -68,29 +69,29 @@ func New(cfg *config.Config, mounts []config.Mount, log *slog.Logger) (*Server, 
 	ctx, cancel := context.WithCancel(context.Background())
 	tracker := stats.New()
 	s := &Server{
-		cfg:        cfg,
-		store:      store,
-		log:        log,
-		slow:       cfg.SlowBytes(),
-		routesPath: cfg.RoutesPath,
-		tracker:    tracker,
-		started:    time.Now(),
-		ctx:        ctx,
-		cancel:     cancel,
+		cfg:     cfg,
+		store:   store,
+		log:     log,
+		slow:    cfg.SlowBytes(),
+		cfgPath: cfg.ConfigPath,
+		tracker: tracker,
+		started: time.Now(),
+		ctx:     ctx,
+		cancel:  cancel,
 	}
-	s.status.Store(&routesStatus{path: cfg.RoutesPath})
+	s.status.Store(&configStatus{path: cfg.ConfigPath, proxy: config.ProxyDisplay(f.Proxy)})
 	s.dl = fetch.New(ctx, cfg.UpstreamIdleTimeout.Duration(), tracker)
 	s.admin = admin.New(s)
-	if err := s.applyMounts(mounts); err != nil {
+	if err := s.applyMounts(f.Mounts, f.Proxy); err != nil {
 		cancel()
 		return nil, err
 	}
-	s.markLoaded(cfg.RoutesRaw, s.started)
+	s.markLoaded(cfg.ConfigRaw, s.started, config.ProxyDisplay(f.Proxy))
 	return s, nil
 }
 
-// applyMounts 用给定挂载点重建路由表；全部构建成功后才原子替换。
-func (s *Server) applyMounts(mounts []config.Mount) error {
+// applyMounts 用给定挂载点与回源代理重建路由表；全部构建成功后才原子替换。
+func (s *Server) applyMounts(mounts []config.Mount, proxy *url.URL) error {
 	if len(mounts) == 0 {
 		return fmt.Errorf("no mount")
 	}
@@ -112,7 +113,7 @@ func (s *Server) applyMounts(mounts []config.Mount) error {
 			HeaderTimeout:      s.cfg.UpstreamHeaderTimeout.Duration(),
 			Cooldown:           s.cfg.FallbackCooldown.Duration(),
 			FallbackOnNotFound: m.FallbackOnNotFound,
-			Proxy:              s.cfg.UpstreamProxy,
+			Proxy:              proxy,
 			Mount:              m.Path,
 			Logger:             s.log,
 		})
@@ -209,7 +210,7 @@ func (s *Server) Info() admin.Info {
 		CacheTotalBytes: s.cfg.CacheTotalBytes,
 		Bandwidth:       s.cfg.Bandwidth,
 		StartedAt:       s.started,
-		Routes:          s.RoutesState(),
+		Config:          s.ConfigState(),
 	}
 }
 

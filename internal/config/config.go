@@ -3,9 +3,11 @@
 // 只有两类配置，不多不少：
 //
 //  1. 运行参数——全部来自环境变量（PIPEVINE_*，可被同名 flag 一次性覆盖），启动即冻结。
-//     没有配置文件：改运行参数要重启进程。见 env.go。
-//  2. 路由映射——routes.json 是「挂载点 → 上游」的唯一来源，可修改、可热更新，
-//     由内容轮询自动重载（见 routes.go 与 poll.go）。代码不内置任何上游地址（见设计文档 2.2）。
+//     改这些值要重启进程。见 env.go。
+//  2. 持久配置——config.json 是唯一可修改、可热更新的文件，也是回源代理的唯一出处。
+//     它含 routes（「挂载点 → 上游」映射）与 proxy 两个板块，由内容轮询自动重载，
+//     也可在监控页的设置面板里整份编辑（见 file.go 与 poll.go）。
+//     代码不内置任何上游地址（见设计文档 2.2）。
 package config
 
 import (
@@ -31,7 +33,7 @@ type Duration time.Duration
 // Duration 返回标准库时长。
 func (d Duration) Duration() time.Duration { return time.Duration(d) }
 
-// Mount 是一个挂载点：客户端 URL 前缀 ↔ 一组有序上游（由 routes.json 解析填充）。
+// Mount 是一个挂载点：客户端 URL 前缀 ↔ 一组有序上游（由 config.json 的 routes 板块解析填充）。
 type Mount struct {
 	// ID 是缓存分区名，由 mount 派生：<cache_dir>/<协议>/<ID>/。
 	ID string
@@ -73,16 +75,12 @@ type Config struct {
 	// Bandwidth 是下行带宽估算（字节/秒），只用于访问日志的快慢判定，
 	// 来自环境变量 PIPEVINE_BANDWIDTH，默认 200KB/s。
 	Bandwidth int64
-	// UpstreamProxy 是回源使用的 HTTP 代理，来自环境变量 PIPEVINE_PROXY。
-	// nil 表示直连：不读 HTTP_PROXY / HTTPS_PROXY / NO_PROXY，
-	// 避免环境里遗留的代理设置让回源悄悄绕路。
-	UpstreamProxy *url.URL
 
-	// RoutesPath 是实际加载的路由文件路径，热重载、内容轮询与 -dump 使用。
-	RoutesPath string
-	// RoutesRaw 是启动时那份路由文件的原始字节，用于给「当前生效配置」建立初值：
+	// ConfigPath 是实际加载的配置文件路径，热重载、内容轮询与 -dump 使用。
+	ConfigPath string
+	// ConfigRaw 是启动时那份配置文件的原始字节，用于给「当前生效配置」建立初值：
 	// 首次热重载失败时也要有东西可落盘。加载成功后不被热重载更新。
-	RoutesRaw []byte
+	ConfigRaw []byte
 }
 
 // Default 是运行参数默认值的唯一出处：环境变量与 flag 只覆盖被显式提供的那几项。
@@ -100,37 +98,37 @@ func Default() Config {
 	}
 }
 
-// Load 读取运行参数（环境变量 + flag 覆盖）与 routes.json，返回配置与挂载点。
+// Load 读取运行参数（环境变量 + flag 覆盖）与 config.json，返回配置与文件解析结果。
 //
-// env 与路由文件的两类错误合并成一份列表一次报完（AGENTS.md「二」）。
+// env 与配置文件的两类错误合并成一份列表一次报完（AGENTS.md「二」）。
 // 任一定位失败即返回错误，调用方必须退出，不做回退；首次加载失败时
 // 不存在「正在使用的配置」，因此不会吐出任何文件。
-func Load(ov Overrides) (*Config, []Mount, error) {
+func Load(ov Overrides) (*Config, *File, error) {
 	cfg := Default()
 	errs := &Issues{Source: "env"}
 	loadRuntime(ov, &cfg, errs)
 
-	path := RoutesPath(ov.Routes)
-	cfg.RoutesPath = path
+	path := ConfigPath(ov.Config)
+	cfg.ConfigPath = path
 
 	raw, err := os.ReadFile(path)
 	if err != nil {
-		errs.Add(EnvRoutes, "read routes file %s: %v", path, err)
+		errs.Add(EnvConfig, "read config file %s: %v", path, err)
 		return nil, nil, errs.Err()
 	}
-	mounts, perr := ParseRoutes(path, raw)
+	f, perr := ParseFile(path, raw)
 	if perr != nil {
 		errs.AbsorbErr(filepath.Base(path), perr)
 		return nil, nil, errs.Err()
 	}
 	if errs.Len() > 0 {
-		// env 有错但路由没错时也走到这里：一次把两边都报完，不先服务带病的配置。
+		// env 有错但配置文件没错时也走到这里：一次把两边都报完，不先服务带病的配置。
 		return nil, nil, errs.Err()
 	}
 
-	cfg.FillMountDefaults(mounts)
-	cfg.RoutesRaw = raw
-	return &cfg, mounts, nil
+	cfg.FillMountDefaults(f.Mounts)
+	cfg.ConfigRaw = raw
+	return &cfg, f, nil
 }
 
 // FillMountDefaults 把挂载点未显式配置的索引页 TTL 回落到全局值。
@@ -144,19 +142,6 @@ func (c *Config) FillMountDefaults(mounts []Mount) {
 			mounts[i].MetadataTTL = c.MetadataTTL
 		}
 	}
-}
-
-// ProxyDisplay 返回脱敏后的回源代理描述，供日志与 -dump 使用。
-// 代理 URL 里的密码以 ****** 代替，避免写进日志。
-func (c *Config) ProxyDisplay() string {
-	if c.UpstreamProxy == nil {
-		return "direct (HTTP_PROXY / HTTPS_PROXY are not read)"
-	}
-	u := c.UpstreamProxy
-	if u.User != nil {
-		return u.Scheme + "://" + u.User.Username() + ":******@" + u.Host
-	}
-	return u.Scheme + "://" + u.Host
 }
 
 // Quota 计算该挂载点的缓存配额：显式配置优先；全局上限为 0 表示不限制

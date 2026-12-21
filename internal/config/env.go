@@ -1,4 +1,5 @@
 // 运行参数层：全部来自环境变量，启动即冻结，进程生命周期内不可变。
+// PIPEVINE_CONFIG 冻结的是配置文件的路径；文件内容（routes 与 proxy 板块）另走热重载，见 file.go 与 poll.go。
 //
 // 优先级 flag > 环境变量 > Default()。默认值只在 Default() 写一次，这里不重复字面量；
 // 显式给了值但非法一律记错误，不静默回落到默认（AGENTS.md「二、不做兜底」）——
@@ -8,7 +9,6 @@ package config
 import (
 	"fmt"
 	"log/slog"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -25,16 +25,15 @@ const (
 	EnvUpstreamHeaderTimeout = "PIPEVINE_UPSTREAM_HEADER_TIMEOUT"
 	EnvUpstreamIdleTimeout   = "PIPEVINE_UPSTREAM_IDLE_TIMEOUT"
 	EnvLogLevel              = "PIPEVINE_LOG_LEVEL"
-	EnvRoutes                = "PIPEVINE_ROUTES"
+	EnvConfig                = "PIPEVINE_CONFIG"
 	EnvBandwidth             = "PIPEVINE_BANDWIDTH"
-	EnvProxy                 = "PIPEVINE_PROXY"
 )
 
 // Overrides 是命令行 flag 提供的一次性覆盖，空串表示没给。
 type Overrides struct {
 	Listen   string
 	CacheDir string
-	Routes   string
+	Config   string
 	LogLevel string
 }
 
@@ -102,7 +101,7 @@ func loadRuntime(ov Overrides, cfg *Config, errs *Issues) {
 		}
 	}
 
-	// 带宽与代理只有环境变量入口，报错定位即变量名。
+	// 带宽只有环境变量入口，报错定位即变量名。
 	if s := lookup(EnvBandwidth, "", ""); s.present {
 		n, err := parseSize(s.value, true)
 		switch {
@@ -110,15 +109,6 @@ func loadRuntime(ov Overrides, cfg *Config, errs *Issues) {
 			errs.Add(s.ptr, "%s", err)
 		default:
 			cfg.Bandwidth = n
-		}
-	}
-	if s := lookup(EnvProxy, "", ""); s.present {
-		u, err := parseProxy(s.value)
-		switch {
-		case err != nil:
-			errs.Add(s.ptr, "%s", err)
-		default:
-			cfg.UpstreamProxy = u
 		}
 	}
 
@@ -150,7 +140,7 @@ func parseLogLevel(s setting) (slog.Level, error) {
 }
 
 // parseDurationValue 解析时长，接受 "30s" / "5m" 与裸秒数（"300"）。
-// 环境变量与 routes.json 的 index_ttl 共用这一份语法。
+// 环境变量与 config.json 的 index_ttl 共用这一份语法。
 func parseDurationValue(raw string) (Duration, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -201,31 +191,4 @@ func parseSize(raw string, requireUnit bool) (int64, error) {
 		return -int64(n * float64(mult)), nil
 	}
 	return int64(n * float64(mult)), nil
-}
-
-// parseProxy 解析 PIPEVINE_PROXY，空值表示直连（返回 nil）。
-// 只接受 http / https：socks5 需要额外拨号器，未接入。
-func parseProxy(raw string) (*url.URL, error) {
-	if raw == "" {
-		return nil, nil
-	}
-	if !strings.Contains(raw, "://") {
-		return nil, fmt.Errorf("invalid proxy %q: missing scheme (write http://127.0.0.1:7897)", raw)
-	}
-	u, err := url.Parse(raw)
-	if err != nil {
-		return nil, fmt.Errorf("invalid proxy %q: %w", raw, err)
-	}
-	switch u.Scheme {
-	case "http", "https":
-	default:
-		return nil, fmt.Errorf("unsupported proxy scheme %q in %q (only http / https; socks5 is not wired up)", u.Scheme, raw)
-	}
-	if u.Host == "" {
-		return nil, fmt.Errorf("invalid proxy %q: missing host (write http://127.0.0.1:7897)", raw)
-	}
-	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
-		return nil, fmt.Errorf("invalid proxy %q: want scheme://[user:pass@]host:port, no path, query or fragment", raw)
-	}
-	return u, nil
 }

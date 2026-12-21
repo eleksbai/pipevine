@@ -30,7 +30,7 @@ browser 127.0.0.1 REQ - /favicon.ico
 
 监控首页 `/`、管理接口 `/admin/*` 与 `/llms.txt`、`/capabilities.txt` **不写访问日志**：页面每 1 秒轮询一次，照常记录会淹没包流量；后台自身的错误另有 WARN 日志。
 
-判定只看路径首段，与 `routes.json` 当前内容无关：`/pip/pypi`（缺末尾斜杠）首段是 `pip`，也算 `client`，不因它最后走重定向而变成 `browser`。
+判定只看路径首段，与 `config.json` 当前内容无关：`/pip/pypi`（缺末尾斜杠）首段是 `pip`，也算 `client`，不因它最后走重定向而变成 `browser`。
 
 ### END 行的终态词
 

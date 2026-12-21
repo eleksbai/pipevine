@@ -12,7 +12,7 @@ import (
 // 不清就会串味。
 var allEnvs = []string{
 	EnvListen, EnvCacheDir, EnvCacheTotalBytes, EnvMetadataTTL, EnvFallbackCooldown,
-	EnvUpstreamHeaderTimeout, EnvUpstreamIdleTimeout, EnvLogLevel, EnvRoutes, EnvBandwidth, EnvProxy,
+	EnvUpstreamHeaderTimeout, EnvUpstreamIdleTimeout, EnvLogLevel, EnvConfig, EnvBandwidth,
 }
 
 // clearEnv 让测试从「一个变量都没设」开始，结束后恢复原值。
@@ -56,9 +56,6 @@ func TestRuntime(t *testing.T) {
 		if cfg.FallbackCooldown.Duration() != 30*time.Second {
 			t.Errorf("fallback_cooldown = %s, want the untouched default 30s", cfg.FallbackCooldown.Duration())
 		}
-		if cfg.UpstreamProxy != nil {
-			t.Errorf("upstream proxy = %v, want nil (direct) when PIPEVINE_PROXY is unset", cfg.UpstreamProxy)
-		}
 	})
 
 	// 显式给了非法值不能静默回落成默认（AGENTS.md「二、不做兜底」）。
@@ -66,18 +63,17 @@ func TestRuntime(t *testing.T) {
 		clearEnv(t)
 		t.Setenv(EnvMetadataTTL, "soon")
 		t.Setenv(EnvLogLevel, "verbose")
-		t.Setenv(EnvProxy, "socks5://127.0.0.1:7897")
 		t.Setenv(EnvListen, "   ")
 
 		cfg, errs := load(t, Overrides{})
-		if errs.Len() != 4 {
-			t.Fatalf("issues = %d, want 4 together:\n%v", errs.Len(), errs.Err())
+		if errs.Len() != 3 {
+			t.Fatalf("issues = %d, want 3 together:\n%v", errs.Len(), errs.Err())
 		}
 		if cfg.Listen != ":6181" {
 			t.Errorf("listen = %s, want the default left intact on error", cfg.Listen)
 		}
 		text := errs.Err().Error()
-		for _, want := range []string{EnvMetadataTTL, EnvLogLevel, EnvProxy, EnvListen} {
+		for _, want := range []string{EnvMetadataTTL, EnvLogLevel, EnvListen} {
 			if !strings.Contains(text, want) {
 				t.Errorf("report missing the locator %s:\n%s", want, text)
 			}

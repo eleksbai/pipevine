@@ -1,6 +1,8 @@
-# Pipevine 部署示例。与 README「Docker 部署」那条 docker run 的差别只有一处：
-# 不挂配置目录，路由用镜像内置的 /app/routes.json；要热更新路由就照 README 挂 ./conf。
-# 改上游不热更新时：编辑仓库根 routes.json → ./build.sh → docker compose up -d 重建容器。
+# Pipevine 部署示例。与 README「Docker 部署」那条 docker run 等价，只是写成 compose。
+# 配置走镜像里的两份：出厂件 /app/config.json（只读参考，页面「加载默认配置」的来源），
+# 运行件 /data/conf/config.json（网页保存写这里，热重载 1s 内生效）。
+# 不想留在线改动就把运行件烧进镜像：编辑仓库根 config.json → ./build.sh → docker compose up -d，
+# 注意命名卷里已有旧内容时重建镜像不会覆盖它，需要 docker compose down -v 或手工清卷。
 # 要改运行参数就在 service 下加 environment:（如 PIPEVINE_LOG_LEVEL: debug），全表见 README。
 #
 #   docker compose up -d
@@ -12,11 +14,13 @@ services:
     # 崩溃与宿主重启后自动拉起，手动 stop 的不再起
     restart: unless-stopped
     ports:
-      # 数据面与只读监控同端口；只要本机可达就写 "127.0.0.1:6181:6181"
+      # 数据面与监控同端口；只要本机可达就写 "127.0.0.1:6181:6181"
       - "6181:6181"
     volumes:
       # 缓存用命名卷：读写比 bind mount 快，内容也不需要从宿主直接看
       - pipevine-cache:/data/cache
+      # 配置卷保住网页上的改动；改成 bind mount 就给目录（别挂单文件），且要 1000:1000 可写
+      - pipevine-conf:/data/conf
     # 日志走 stdout，不封顶会吃满宿主磁盘
     logging:
       driver: json-file
@@ -25,5 +29,6 @@ services:
         max-file: "3"
 
 volumes:
-  # 由 compose 建与删（卷名带项目前缀 pipevine_pipevine-cache）；`down -v` 会连缓存一起清掉。
+  # 由 compose 建与删（卷名带项目前缀 pipevine_pipevine-cache）；`down -v` 会连缓存与配置一起清掉。
   pipevine-cache:
+  pipevine-conf:

@@ -28,7 +28,7 @@ type Options struct {
 	// FallbackOnNotFound 打开后 404/410 也尝试下一个上游（go 语义），
 	// 用于主上游是镜像站、尚未同步到新包的场景。
 	FallbackOnNotFound bool
-	// Proxy 是回源代理（来自 PIPEVINE_PROXY）；nil 表示直连，
+	// Proxy 是回源代理（来自 config.json 的 proxy 板块）；nil 表示直连，
 	// 不读 HTTP_PROXY / HTTPS_PROXY / NO_PROXY。
 	Proxy *url.URL
 	// Mount 是挂载点前缀，只进日志，不参与回源。

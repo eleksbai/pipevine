@@ -1,6 +1,6 @@
 # Pipevine 设计文档
 
-日期：2026-12-07 · 状态：M1（pip）/ M4（apt）已实现，M6 只读监控已完成；M2 / M3 / M5 与 M6 的写操作未开始
+日期：2026-12-07 · 更新：2026-12-19 · 状态：M1（pip）/ M4（apt）/ M6 监控后台（含 `config.json` 在线编辑）已实现；M2 / M3 / M5 未开始
 
 本文档是设计决策的唯一记录处，后续调整直接改这里。
 
@@ -78,7 +78,7 @@
 | docker `hub` `:8083` | `registry-1.docker.io` | `registry-mirrors: ["http://127.0.0.1:8083"]` |
 | docker `tcr` `:8084` | `<id>.tencentcloudcr.com` | `docker pull 127.0.0.1:8084/<ns>/<repo>` 或 containerd `hosts.toml` |
 
-挂载点与上游 base 的映射全部由配置声明，代码不内置任何上游。映射文件已改为独立的 `routes.json`（便于 WebUI 整份读写），字段与校验规则见 [routing.md](routing.md)；上游 base 填的是**索引页根**，客户端 URL、`rel` 与缓存目录的对应关系见 [index-url-simple.md](index-url-simple.md)。
+挂载点与上游 base 的映射全部由配置声明，代码不内置任何上游。映射与回源代理写在同一份 `config.json`（`routes` 与 `proxy` 两个板块，便于 WebUI 整份读写），字段与校验规则见 [routing.md](routing.md)；上游 base 填的是**索引页根**，客户端 URL、`rel` 与缓存目录的对应关系见 [index-url-simple.md](index-url-simple.md)。
 
 ### 2.3 多上游回退
 
@@ -91,7 +91,7 @@
 - 映射型协议（pip 索引页、npm 元数据）在拉元数据时就确定文件所在上游，文件请求按映射直连该上游、不重新选择；映射的上游失败时返回 5xx，不跨上游猜文件位置
 - docker 不适用：端口与上游 1:1，多镜像源由客户端侧负责（dockerd `registry-mirrors` 列表 / containerd 多个 `[host]`）
 
-配置示意（`routes.json` 片段；上游为带 `name` 的对象数组，无 `id`）：
+配置示意（`config.json` 的 `routes.mounts[]` 片段；上游为带 `name` 的对象数组，无 `id`）：
 
 ```json
 {
@@ -193,7 +193,7 @@
 - 文件缓存键：pip 用「rel 层 + 包名@版本 + 上游名 + 文件名」；apt / npm / go 仍用规范化路径镜像（同 proxpi），docker 另以 digest 校验
 - 多上游共用一库：缓存键不含具体上游 URL，对象元数据记录实际来源上游，同一对象不会因切上游而重复缓存
 - 可变入口（pip 索引页、npm 元数据、go `@v/list` 与 `@latest`、apt Release）走新鲜度窗口 + 条件请求；不可变对象（wheel、tarball、模块 `.zip`、`.deb`、blob）长期缓存
-- 上游异常（超时、连不上、5xx）时的行为由 `routes.json` 里**挂载点级**的 `stale_on_error` 决定：默认 `false` = 如实返回错误告知客户端；`true` = 退回本地过期副本（`X-Pipevine-Cache: stale`）。策略随挂载点走，不设全局开关。**当前代码尚未按它分支**：只要本地有旧副本就返回旧副本，见 15.2
+- 上游异常（超时、连不上、5xx）时的行为由 `config.json` 里**挂载点级**的 `routes.mounts[i].stale_on_error` 决定：默认 `false` = 如实返回错误告知客户端；`true` = 退回本地过期副本（`X-Pipevine-Cache: stale`）。策略随挂载点走，不设全局开关。**当前代码尚未按它分支**：只要本地有旧副本就返回旧副本，见 15.2
 - 容量：按对象写入时间淘汰（先进先出，不用 LFU；命中不再刷 mtime，热对象不因被反复命中而躲过淘汰），每个挂载点独立配额，超限只淘汰自身、互不影响；pip 的淘汰单位是版本目录，整体 `RemoveAll`；总容量上限可配置，**默认不限（不设 `PIPEVINE_CACHE_TOTAL_BYTES` 就不做任何淘汰）**，配了才在未单独配置的挂载点间按数量均分
 - 不跨上游去重：同一文件 / blob 出现在两个上游时各存一份，换取隔离与独立淘汰（明确接受的代价）
 - 单飞合并 + tee 流式落盘，GB 级文件不进进程堆
@@ -203,15 +203,16 @@
 
 > **pip 布局已重新设计**：改为「挂载点 / rel 层 / 包名@版本 / 上游名」四层，版本目录内放 `_meta.json` 与对象文件，不再镜像上游路径；包数据**懒更新**（用到才落盘）。apt 保持本文的镜像布局。字段与命中流程的定稿见 [index-url-simple.md](index-url-simple.md)，布局细节与性能账见 [cache.md](cache.md)。本章其余描述对 apt 仍然有效。
 
-## 9. 监控后台（只读，同端口）
+## 9. 监控后台（同端口）
 
 - 与缓存服务同一个 Go 二进制、同一个监听端口，根路径 `/` 与 `/admin/` 是同一个监控页；不新增管理端口，Docker 不需要额外端口映射
-- 只读：概览与挂载点用量、按渠道筛选的最近访问、缓存对象清单、对象命中次数、正在进行的客户端请求与上游下载、速率与预计剩余时间，以及最近完成 100 条任务（含开始/完成时间）
+- 数据面只读：概览与挂载点用量、按渠道筛选的最近访问、缓存对象清单、对象命中次数、正在进行的客户端请求与上游下载、速率与预计剩余时间，以及最近完成 100 条任务（含开始/完成时间）
+- 唯一的写入口是配置：顶栏齿轮打开设置面板，`PUT /admin/config` 整份覆写 `config.json` 并立即生效（先校验后写盘，无 etag / 乐观锁，见 [routing.md](routing.md) 第 8 节）；不清缓存、不删对象
 - 数据来源：进程内任务表与最近访问环形缓冲（`internal/stats`）+ 内存缓存清单（`internal/cache` 的 `Index()`：启动时扫描目录建基线，之后由写入 / 命中 / 删除 / 淘汰增量维护）+ `du -sk` 用量（`DirUsage()`，10 秒缓存）；监控请求不触发扫盘，清单的派生计数按结构版本号（`StructRev()`）缓存
 - 页面默认展示最近 100 条访问，可加载到 1000 条；概览与最近访问每 1 秒轮询
-- `/llms.txt` 与 `/capabilities.txt` 由当前 `routes.json` 与运行参数动态生成，供 AI 理解如何接入与读取监控数据
+- `/llms.txt` 与 `/capabilities.txt` 由当前 `config.json` 与运行参数动态生成，供 AI 理解如何接入与读取监控数据
 - 无鉴权（不按地址或身份限制接入，网络暴露范围由部署决定）；后台请求不写访问日志，避免 1 秒一次轮询淹没包流量日志
-- 不做：独立端口/进程、历史曲线、告警、缓存清理、路由写操作（`routes.json` 的 PUT / validate 仍是设计）
+- 不做：独立端口/进程、历史曲线、告警、缓存清理、配置的增量 patch 与单挂载点增删接口、validate-only 端点
 - 契约、JSON 字段与指标口径见 [monitoring.md](monitoring.md)
 
 ## 10. 语言与资源估算
@@ -245,7 +246,7 @@
 - M3 go 通路：GOPROXY 透传（含 sumdb）
 - M4 apt（完成）
 - M5 docker：Hub mirror 端口 + 非 Hub registry 端口（见 7）
-- M6 只读监控后台与统计（部分完成：同端口 `/`、`/admin/`、overview / access / catalog、llms.txt / capabilities.txt；历史曲线、鉴权、写操作未开始）
+- M6 监控后台与统计（完成：同端口 `/`、`/admin/`、overview / access / catalog、llms.txt / capabilities.txt、`config.json` 的设置面板在线编辑与保存生效；历史曲线、鉴权、缓存清理写操作未做）
 
 每个阶段先跑通端到端，再补边界。
 
@@ -273,12 +274,12 @@
 | 包 | 职责 |
 |---|---|
 | `cmd/pipevine` | 进程入口：参数、优雅退出、`-dump` 配置干跑 |
-| `internal/config` | YAML 加载与校验；挂载点与有序上游 |
+| `internal/config` | 运行参数（`PIPEVINE_*`）与 `config.json` 的解析校验；挂载点、有序上游与回源代理；内容轮询 |
 | `internal/cache` | 按挂载点分库、临时文件 + 原子 rename、元数据旁文件、配额淘汰 |
 | `internal/upstream` | 主备选择（连接/超时/5xx/429 回退）、冷却窗口、回退日志 |
 | `internal/fetch` | 单飞下载 + 边下边发 + 磁盘扇出（ReadAt 多读者） |
 | `internal/stats` | 活跃客户端请求、上游下载、挂载点计数与速率采样 |
-| `internal/admin` | 只读监控页、overview / catalog API、llms.txt / capabilities.txt |
+| `internal/admin` | 监控页、overview / catalog API、配置读写接口（`GET / PUT /admin/config`、`GET /admin/config/default`）、llms.txt / capabilities.txt |
 | `internal/pip` | PEP 503 索引流式重写、文件名映射表、文件缓存 |
 | `internal/apt` | 仓库文件缓存、可变/不可变判定、条件请求与 Range |
 | `internal/httpx` | 错误响应、流式 Flush、响应统计与访问日志 |
@@ -294,8 +295,9 @@
 - **PEP 658**：`<wheel>.metadata` 不出现在索引页，按所属 wheel 的映射推导（映射 URL + `.metadata`）后再回源。
 - **映射型文件不参与多上游选择**（沿用 2.3）：登记的是首次解析到的上游 URL，文件回源失败直接 5xx，不猜其他上游。
 - **apt 未命中时的 HEAD / Range / 条件请求直接透传**，不落盘：保证续传与 304 语义；命中缓存后 Range、If-Modified-Since、304 由 `http.ServeContent` 按缓存文件提供。
-- **apt 回源失败时返回过期副本**（`X-Pipevine-Cache: stale`）：弱网下比让客户端空等更有用；pip 索引页同理。目标态改为可配置——`routes.json` 里每个挂载点各自的 `stale_on_error`，默认 `false`（如实告知客户端上游异常），要保留过期副本需显式置 `true`；当前代码仍是「总是返回过期副本」。
+- **apt 回源失败时返回过期副本**（`X-Pipevine-Cache: stale`）：弱网下比让客户端空等更有用；pip 索引页同理。目标态改为可配置——`config.json` 里每个挂载点各自的 `routes.mounts[i].stale_on_error`，默认 `false`（如实告知客户端上游异常），要保留过期副本需显式置 `true`；当前代码仍是「总是返回过期副本」。
 - **淘汰按对象写入时间（mtime）先进先出**：命中不再 `chtimes` 打点，也不维护计数落盘。代价是热对象不会因为常被命中而躲过淘汰，换来的是命中路径零磁盘写。目标态见 `cache.md`：按版本目录 mtime 淘汰，命中时只 `chtimes` 目录一次。
+- **一份 `config.json` 装下路由与回源代理，并提供网页编辑**：原 `routes.json` 改名 `config.json`，`mounts` 整段包进 `routes` 板块，回源代理从 `PIPEVINE_PROXY` 环境变量降级成 `proxy` 配置项。理由是同一件事——两者都是「运维随时想改、改完就该生效」的持久配置，分成一个文件加一个环境变量只会让「当前跑的是什么」要跨两处去拼，而保存动作要能整份读、整份写，JSON 比 YAML 稳（注释与缩进不会丢）。代价：代理不再是启动即冻结的运行参数，改错的后果从「启动失败」变成「这份配置被拒绝、旧配置继续服务」，由 `overview.config.last_error` 与设置面板如实暴露；`PIPEVINE_PROXY` 直接删除，不留双读。写接口不做 etag / 乐观锁（后保存的赢，退路 `config.json.bak`），面板入口只有顶栏一个齿轮。详见 [routing.md](routing.md) 第 2、8 节。
 
 ### 15.3 响应头与访问日志
 
@@ -326,7 +328,7 @@
 
 ### 15.5 已知限制
 
-- 监控后台只读：无历史曲线、无告警、无鉴权、无缓存清理与路由写操作（reload 除外）
+- 监控后台对数据只读：无历史曲线、无告警、无鉴权、无缓存清理写操作；唯一的写是整份覆写 `config.json`（无增量 patch、无 etag）
 - 监控页的速率是轮询间隔内的瞬时值，不是长期平均；对象命中次数只在内存，重启归零
 - 无 TLS，上行 HTTP
 - npm / go / docker 未实现

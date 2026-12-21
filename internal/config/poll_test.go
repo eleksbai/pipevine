@@ -8,10 +8,10 @@ import (
 
 // 轮询器的全部判据：只交付「完整且新」的内容，故障不刷屏。
 // 数据面必须不受轮询状态影响，这三条就是它的定义。
-// 一律直接调 check()，不用真实时钟：两个周期才交付是逻辑，等多久是 RoutesPoll 的事。
+// 一律直接调 check()，不用真实时钟：两个周期才交付是逻辑，等多久是 ConfigPoll 的事。
 func TestPoller(t *testing.T) {
 	t.Run("delivers stable content once", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "routes.json")
+		path := filepath.Join(t.TempDir(), "config.json")
 		if err := os.WriteFile(path, []byte("v1"), 0o644); err != nil {
 			t.Fatal(err)
 		}
@@ -38,7 +38,7 @@ func TestPoller(t *testing.T) {
 
 	// 半写入保护：第一轮看到残缺，第二轮看到完整——两次不一致就不交付，直到内容稳定。
 	t.Run("never delivers a partial write", func(t *testing.T) {
-		path := filepath.Join(t.TempDir(), "routes.json")
+		path := filepath.Join(t.TempDir(), "config.json")
 		partial, final := `{"mounts":`, `{"mounts":[{"protocol":"pip"}]}`
 		if err := os.WriteFile(path, []byte(partial), 0o644); err != nil {
 			t.Fatal(err)

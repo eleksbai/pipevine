@@ -33,20 +33,20 @@ func main() {
 
 func run() error {
 	// flag 只是运行参数的一次性覆盖，优先级 flag > 环境变量 > 默认值；
-	// 没有任何配置文件（见 internal/config 包注释）。
+	// 唯一的持久配置是 config.json（routes + proxy 两个板块，见 internal/config 包注释）。
 	var (
-		routesPath = flag.String("routes", "", "路由文件路径，覆盖 PIPEVINE_ROUTES 与 ./routes.json")
-		listen     = flag.String("listen", "", "监听地址，覆盖 PIPEVINE_LISTEN")
-		cacheDir   = flag.String("cache-dir", "", "缓存根目录，覆盖 PIPEVINE_CACHE_DIR")
-		dump       = flag.Bool("dump", false, "只打印解析后的配置并退出（不监听、不落盘）")
-		logLevel   = flag.String("log-level", "", "日志级别：debug / info / warn / error，覆盖 PIPEVINE_LOG_LEVEL")
+		cfgPath  = flag.String("config", "", "配置文件路径，覆盖 PIPEVINE_CONFIG 与 ./config.json")
+		listen   = flag.String("listen", "", "监听地址，覆盖 PIPEVINE_LISTEN")
+		cacheDir = flag.String("cache-dir", "", "缓存根目录，覆盖 PIPEVINE_CACHE_DIR")
+		dump     = flag.Bool("dump", false, "只打印解析后的配置并退出（不监听、不落盘）")
+		logLevel = flag.String("log-level", "", "日志级别：debug / info / warn / error，覆盖 PIPEVINE_LOG_LEVEL")
 	)
 	flag.Parse()
 
-	cfg, mounts, err := config.Load(config.Overrides{
+	cfg, f, err := config.Load(config.Overrides{
 		Listen:   *listen,
 		CacheDir: *cacheDir,
-		Routes:   *routesPath,
+		Config:   *cfgPath,
 		LogLevel: *logLevel,
 	})
 	if err != nil {
@@ -55,19 +55,19 @@ func run() error {
 	log := logging.New(os.Stdout, cfg.LogLevel)
 
 	if *dump {
-		dumpConfig(cfg, mounts)
+		dumpConfig(cfg, f)
 		return nil
 	}
 
 	log.Info(fmt.Sprintf("bandwidth %dKB/s, slow threshold %dKB", cfg.Bandwidth>>10, cfg.SlowBytes()>>10))
-	log.Info("upstream proxy " + cfg.ProxyDisplay())
+	log.Info("upstream proxy " + config.ProxyDisplay(f.Proxy))
 
-	srv, err := server.New(cfg, mounts, log)
+	srv, err := server.New(cfg, f, log)
 	if err != nil {
 		return err
 	}
 	defer srv.Close()
-	srv.PollRoutes()
+	srv.PollConfig()
 
 	// SIGHUP 是轮询之外的人工触发（想立刻生效、或不想等一个周期）：拒绝原因与落盘由 reload 自己记录。
 	hup := make(chan os.Signal, 1)
@@ -75,8 +75,8 @@ func run() error {
 	defer signal.Stop(hup)
 	go func() {
 		for range hup {
-			if err := srv.ReloadRoutes(); err != nil {
-				log.Warn("reload routes failed, keeping current table", "err", err)
+			if err := srv.ReloadConfig(); err != nil {
+				log.Warn("reload config failed, keeping current table", "err", err)
 			}
 		}
 	}()
@@ -184,10 +184,11 @@ func virtualIface(name string) bool {
 	return false
 }
 
-// dumpConfig 输出解析后的运行参数与挂载点，便于改配置后干跑校验。
-func dumpConfig(cfg *config.Config, mounts []config.Mount) {
+// dumpConfig 输出解析后的运行参数与配置文件内容，便于改配置后干跑校验。
+func dumpConfig(cfg *config.Config, f *config.File) {
+	mounts := f.Mounts
 	fmt.Printf("listen: %s\n", cfg.Listen)
-	fmt.Printf("routes: %s\n", cfg.RoutesPath)
+	fmt.Printf("config: %s\n", cfg.ConfigPath)
 	fmt.Printf("cache_dir: %s\n", cfg.CacheDir)
 	if cfg.CacheTotalBytes > 0 {
 		fmt.Printf("cache_total: %d MiB\n", cfg.CacheTotalBytes>>20)
@@ -199,7 +200,7 @@ func dumpConfig(cfg *config.Config, mounts []config.Mount) {
 	fmt.Printf("upstream_header_timeout: %s\n", cfg.UpstreamHeaderTimeout.Duration())
 	fmt.Printf("upstream_idle_timeout: %s\n", cfg.UpstreamIdleTimeout.Duration())
 	fmt.Printf("bandwidth: %dKB/s (slow threshold %dKB)\n", cfg.Bandwidth>>10, cfg.SlowBytes()>>10)
-	fmt.Printf("upstream_proxy: %s\n", cfg.ProxyDisplay())
+	fmt.Printf("upstream_proxy: %s\n", config.ProxyDisplay(f.Proxy))
 	fmt.Printf("mounts: %d\n", len(mounts))
 	for i := range mounts {
 		m := &mounts[i]

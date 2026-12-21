@@ -1,79 +1,85 @@
 # 路径与源站映射设计
 
-本文定义「客户端路径前缀 ↔ 上游源站」的配置文件 `routes.json`。它是数据面唯一的可写映射来源，后续 WebUI 的编辑、校验、保存都围绕这一个文件完成。
+本文定义「客户端路径前缀 ↔ 上游源站」的配置。它是数据面唯一的可写映射来源，也是 WebUI「设置」面板编辑的对象：一个文件 `config.json`，`routes` 板块放映射，`proxy` 板块放回源代理。
 
 ## 1. 目标与边界
 
-- **声明式**：源站地址只出现在 `routes.json`，代码不内置任何上游（沿用 design.md 2.2）。
+- **声明式**：源站地址与回源代理只出现在 `config.json`，代码不内置任何上游（沿用 design.md 2.2）。
 - **单写者友好**：文件是标准 JSON，能被程序整份读、整份写、整份校验，写回不会丢格式。
 - **可人工维护**：人能直接改、能 `git diff`、能 grep；说明性文字写进文档而不是配置（不设 `note` 字段）。
 - 不做：源站健康探测、权重/随机分流、多源合并、per-mount 鉴权（留待后续）。
 
-## 2. 为什么拆出单独文件
+## 2. 为什么只有一份可热更新的文件
 
-| | 运行参数（环境变量 `PIPEVINE_*`） | `routes.json` |
+| | 运行参数（环境变量 `PIPEVINE_*`） | `config.json` |
 |---|---|---|
-| 内容 | `PIPEVINE_LISTEN`、`PIPEVINE_CACHE_DIR`、`PIPEVINE_CACHE_TOTAL_BYTES`、各类超时、`PIPEVINE_BANDWIDTH`、`PIPEVINE_LOG_LEVEL`、回源代理 `PIPEVINE_PROXY` | 只放 `mounts`：路径、协议、源站列表、索引页 TTL、配额覆盖、回源失败策略（`stale_on_error`） |
-| 谁改 | 运维改环境时，改了要重启 | WebUI / 管理员改业务映射，改完自动生效 |
+| 内容 | `PIPEVINE_LISTEN`、`PIPEVINE_CACHE_DIR`、`PIPEVINE_CACHE_TOTAL_BYTES`、各类超时、`PIPEVINE_BANDWIDTH`、`PIPEVINE_LOG_LEVEL`、配置文件路径 `PIPEVINE_CONFIG` | `routes` 板块：`mounts`（路径、协议、源站列表、索引页 TTL、配额覆盖、回源失败策略）；`proxy` 板块：回源代理 |
+| 谁改 | 运维改环境时，改了要重启 | WebUI / 管理员改业务映射与代理，改完自动生效 |
 | 写回 | 进程只读，启动即冻结 | 程序也要写，必须可整份重写 |
 
-映射单独放一个 JSON 而不是塞进 YAML：YAML 不适合机器写回（注释、缩进、块标量会丢）。运行参数**没有任何配置文件**——全部来自环境变量（回源代理同按 `PIPEVINE_PROXY` 走环境变量，`http://[user:pass@]host:port`，只接受 http / https；不设即直连，不读 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；写错直接启动失败），WebUI 本期也不提供这些入口。
+映射与代理放同一个 JSON 而不是塞进 YAML：YAML 不适合机器写回（注释、缩进、块标量会丢）。除这一份文件之外**没有别的配置载体**——运行参数全部来自环境变量。回源代理过去是 `PIPEVINE_PROXY`，现在降级为配置项：`http://[user:pass@]host:port`，只接受 http / https，省略 `proxy` 键即直连，不读 `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`；写错则是「这份配置被拒绝」（启动时启动失败，运行中保存/热重载失败），不是悄悄回落成直连。
 
 ## 3. 文件位置
 
 查找顺序（前者覆盖后者）：
 
-1. 命令行 `-routes <path>`
-2. 环境变量 `PIPEVINE_ROUTES`
-3. 默认 `./routes.json`
+1. 命令行 `-config <path>`
+2. 环境变量 `PIPEVINE_CONFIG`
+3. 默认 `./config.json`
 
-相对路径按进程工作目录解析。运行参数没有文件载体，只有 `PIPEVINE_*` 环境变量（见第 2 节）。
+相对路径按进程工作目录解析。**冻结的是路径，不是内容**：换文件要重启，改文件内容走第 7 节的热加载。
+
+镜像里带两份同名不同目录的 `config.json`（见 Dockerfile）：`/app/config.json` 是出厂件，进程从不写它，`GET /admin/config/default` 读的就是这个默认路径（忽略 flag 与环境变量，永远指回出厂那份）；`/data/conf/config.json` 是运行件，`PIPEVINE_CONFIG` 指向它，网页保存写它。运维把运行件挂到别处时，出厂那份仍然找得回来。
 
 ## 4. 文件结构
 
-映射的具体取值只维护在仓库根的 [`routes.json`](../routes.json)；本文只解释字段契约，下文片段仅示意字段组合，一切以该文件为准。
+映射的具体取值只维护在仓库根的 [`config.json`](../config.json)；本文只解释字段契约，下文片段仅示意字段组合，一切以该文件为准。
 
 ```json
 {
-  "mounts": [
-    {
-      "protocol": "pip",
-      "mount": "/pip/pypi/",
-      "upstreams": [
-        { "name": "tuna", "url": "https://pypi.tuna.tsinghua.edu.cn/simple/" },
-        { "name": "official", "url": "https://pypi.org/simple/" }
-      ]
-    },
-    {
-      "protocol": "pip",
-      "mount": "/pip/pytorch/",
-      "upstreams": [
-        { "name": "official", "url": "https://download.pytorch.org/whl/" }
-      ],
-      "quota_bytes": 2147483648,
-      "stale_on_error": true
-    },
-    {
-      "protocol": "apt",
-      "mount": "/apt/ubuntu/",
-      "upstreams": [
-        { "name": "official", "url": "http://archive.ubuntu.com/ubuntu/" },
-        { "name": "aliyun", "url": "http://mirrors.aliyun.com/ubuntu/" }
-      ]
-    }
-  ]
+  "routes": {
+    "mounts": [
+      {
+        "protocol": "pip",
+        "mount": "/pip/pypi/",
+        "upstreams": [
+          { "name": "tuna", "url": "https://pypi.tuna.tsinghua.edu.cn/simple/" },
+          { "name": "official", "url": "https://pypi.org/simple/" }
+        ]
+      },
+      {
+        "protocol": "pip",
+        "mount": "/pip/pytorch/",
+        "upstreams": [
+          { "name": "official", "url": "https://download.pytorch.org/whl/" }
+        ],
+        "quota_bytes": 2147483648,
+        "stale_on_error": true
+      },
+      {
+        "protocol": "apt",
+        "mount": "/apt/ubuntu/",
+        "upstreams": [
+          { "name": "official", "url": "http://archive.ubuntu.com/ubuntu/" },
+          { "name": "aliyun", "url": "http://mirrors.aliyun.com/ubuntu/" }
+        ]
+      }
+    ]
+  },
+  "proxy": "http://192.168.1.47:7897"
 }
 ```
 
-顶层只有 `mounts`，没有 `version`、没有 `id`；`upstreams[]` 只有 `name` + `url`，没有 `enabled`、没有 `note`。URL 三段关系与目录布局定稿的理由见 [index-url-simple.md](index-url-simple.md)，本节只给契约。
+顶层只有 `routes` 与 `proxy`，没有 `version`、没有 `id`；`upstreams[]` 只有 `name` + `url`，没有 `enabled`、没有 `note`。URL 三段关系与目录布局定稿的理由见 [index-url-simple.md](index-url-simple.md)，本节只给契约。
 
 ### 4.1 顶层
 
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
-| `mounts` | array | 是 | 至少一项；顶层无其他字段 |
+| `routes.mounts` | array | 是 | 至少一项；`routes` 板块无其他字段 |
+| `proxy` | string \| null | 否 | 回源代理，作用于**全部**挂载点；省略或 `null` = 直连，写成 `""` 是错误（要么别写，要么给能用的地址） |
 
-### 4.2 mounts[]
+### 4.2 routes.mounts[]
 
 | 字段 | 类型 | 必填 | 默认 | 约束 |
 |---|---|---|---|---|
@@ -110,55 +116,63 @@
 
 ## 6. 校验
 
-**全部错误一次报完**，每条带 JSON Pointer 定位，WebUI 可直接映射到表单字段：
+**全部错误一次报完**，每条带板块前缀的 JSON Pointer 定位（`routes.` 或裸 `proxy`），WebUI 可直接映射到表单字段：
 
 ```
-routes.json: mounts[0].upstreams[0].url: must be an http(s) URL, got "ftp://h/"
-routes.json: mounts[1].mount: duplicate mount, already used by mounts[0].mount
-routes.json: mounts[2].upstreams[1].name: duplicate name, already used by upstreams[0].name
-routes.json: mounts[3].upstreams: at least one upstream is required
+config.json: routes.mounts[0].upstreams[0].url: must be an http(s) URL, got "ftp://h/"
+config.json: routes.mounts[1].mount: duplicate mount, already used by routes.mounts[0].mount
+config.json: routes.mounts[2].upstreams[1].name: duplicate name, already used by upstreams[0].name
+config.json: routes.mounts[3].upstreams: at least one upstream is required
+config.json: proxy: unsupported proxy scheme "socks5"
 ```
 
-（报错文本按 AGENTS.md 走英文，原样进日志与响应体。）
+（报错文本按 AGENTS.md 走英文，原样进日志与响应体。前缀是**文件名**而非路径，两个板块共用同一份文件、同一份错误列表——跨板块同时写错会一次报完两条，不会因 `routes` 先错就跳过 `proxy`。）
 
-- 未知键**忽略**，不做 `DisallowUnknownFields` 严格校验：WebUI 会夹带临时字段，缺字段由默认值兜底。
-- `mounts` 为空、`mount` 重复、`upstreams` 为空、`upstreams[].name` 缺失或同挂载点内重复、URL 缺 host、`protocol` 不认识、`index_ttl` 无法解析，均为致命错误。
-- 启动时任一错误 → 打印全部错误并退出非 0；**不做容错降级**，避免半套映射上线。
+- 未知键**忽略**，不做 `DisallowUnknownFields` 严格校验：代价是网页保存会整份重写这个文件、抹掉手写的未识别键（面板上写明了这条）。
+- `routes.mounts` 为空、`mount` 重复、`upstreams` 为空、`upstreams[].name` 缺失或同挂载点内重复、URL 缺 host、`protocol` 不认识、`index_ttl` 无法解析、`proxy` scheme 不是 http/https 或写成了空串，均为致命错误。
+- 启动时任一错误 → 打印全部错误并退出非 0；**不做容错降级**，避免半套映射上线。运行中（热重载 / 网页保存）任一错误 → 整份拒绝，旧表继续服务。
 
 ## 7. 热加载
 
-`routes.json` 由进程自己按周期重读，日常改动不需要任何人再敲一次命令。
+`config.json` 由进程自己按周期重读，日常改动（含网页保存）不需要任何人再敲一次命令。
 
-- **触发方式三种，汇进同一个入口**：内容轮询（默认）、`SIGHUP`、`POST /admin/routes/reload`。三者都走 `Server.reload()`，串在同一把锁上，替换动作只有末尾那一次原子 `Store`。人工触发用来「立刻生效」和「拿完整错误列表」——`reload(nil)` 直接读盘，不经过稳定判据。
-- **为什么是轮询而不是文件监听**：`inotify` 的 watch 绑在 inode 上，目录被替换（`rm -rf` 重建、卷被换）就当场失效且不再报错；它在 NFS 上不投递事件，也跨不进单文件 bind mount（见 README 的 Docker 一节）。任何一种坏法都是**静默**的——进程健康、日志干净，热更新已经不工作了。按路径重读只依赖 `open`/`read`，换文件系统、换容器、换编辑器都是同一套行为。代价是生效延迟：最长两个周期（`RoutesPoll = 1s`，即最坏约 2s、平均约 1.5s）。
+- **触发方式汇进同一个入口**：内容轮询（默认）、`SIGHUP`、`POST /admin/config/reload`、网页保存。前三种都走 `Server.reload()`，保存走 `Server.SaveConfig()`，最终都收在 `reloadLocked()` 上，串在同一把锁（`reloadMu`）里，替换动作只有末尾那一次原子 `Store`。人工触发用来「立刻生效」和「拿完整错误列表」——它直接读盘，不经过稳定判据。
+- **保存 = 写盘 + 应用一起做**：`SaveConfig` 握着同一把锁完成「校验 → 落盘 → 应用」，因此轮询与 `SIGHUP` 不会插进写盘与应用之间；写完之后轮询再读到同一份字节，按「内容没变」直接返回（所以这里绝不能碰 `Poller` 的上一轮哈希，否则会把刚生效那份误报成新配置）。
+- **为什么是轮询而不是文件监听**：`inotify` 的 watch 绑在 inode 上，目录被替换（`rm -rf` 重建、卷被换）就当场失效且不再报错；它在 NFS 上不投递事件，也跨不进单文件 bind mount（见 README 的 Docker 一节）。任何一种坏法都是**静默**的——进程健康、日志干净，热更新已经不工作了。按路径重读只依赖 `open`/`read`，换文件系统、换容器、换编辑器都是同一套行为。代价是生效延迟：最长两个周期（`ConfigPoll = 1s`，即最坏约 2s、平均约 1.5s）。
 - **稳定判据**：每轮读一次内容算 `sha256`；与正在生效那份相同就收工（多数周期只有一次 read），是新内容则等下一轮再读一次，**连续两轮一致才采纳**。truncate→写入 的中间态每次采样都不同，永远凑不出两轮一致，残缺那份因此进不了校验、也不会被误判成「配置写错了」。内容一直变（被脚本持续改写）时就一直不生效，此时用 `POST` 或 `SIGHUP` 能看到真实错误。
 - **不用 `size` / `mtime` 做门控**：只省两三次 syscall，却漏掉保留 mtime 的替换（`cp -p` / `rsync -t` / `tar -xp`，从备份拷回是运维常做的动作）——那时内容变了而 size 与 mtime 都没变，就永远读不到；NFS 的属性缓存还会反过来拖后检测。
-- **流程**：读取 → 全量校验 → 构造新快照 → 原子替换内存中的路由表与各挂载点的上游池。在途请求继续用旧快照（原子指针，旧表引用归零后由 GC 回收），新请求走新快照。
-- **内容没变不重建**：与最后一次生效的字节相同就直接返回，并清掉 `last_error`。重建是真打盘的（pip 注册表全量 `ReadDir`、每挂载点一份新 `Transport`），而轮询会一直读到同一份内容；清记录是因为「把文件改回 `routes.inuse.json`」正是最常见的修复动作，不清就永远挂着「仍在用旧表」的警示，而那份旧表恰恰就是磁盘上这一份。
-- **代码入口**：`config.Poller`（`internal/config/poll.go`）、`Server.PollRoutes()` / `Server.reload()` / `Server.ReloadRoutes()`（`internal/server/routes.go`）；`POST` 只收 POST，校验失败回 400。
-- **校验失败**：保留旧快照继续服务，日志打 warn，接口返回 400 并带上完整错误列表；同时把**最后一次成功生效那份文件的原始字节**吐进进程工作目录的 **`routes.inuse.json`**（固定名、覆盖写，只留最近一次证据），让操作者拿真实基线去对照自己改坏的那份。首次加载就失败时不存在「正在使用的配置」，不落文件。
+- **流程**：读取 → 全量校验 → 构造新快照 → 原子替换内存中的路由表与各挂载点的上游池（含新的回源代理）。在途请求继续用旧快照（原子指针，旧表引用归零后由 GC 回收），新请求走新快照。
+- **只改代理也会重建全部挂载点**：`proxy` 是全局字段，重建会清空各池的上游冷却窗口与 `lastErr`，并重跑 pip 注册表的全量 `ReadDir`。这是「应用即重建」的既有语义，不为「只改了代理」开跳过分支——两条代码路径换一点磁盘 IO，不值。旧 `Transport` 的空闲连接最长再活 90s（`IdleConnTimeout`）。
+- **内容没变不重建**：与最后一次生效的字节相同就直接返回，并清掉 `last_error`。重建是真打盘的（pip 注册表全量 `ReadDir`、每挂载点一份新 `Transport`），而轮询会一直读到同一份内容；清记录是因为「把文件改回 `config.inuse.json`」正是最常见的修复动作，不清就永远挂着「仍在用旧表」的警示，而那份旧表恰恰就是磁盘上这一份。
+- **代码入口**：`config.Poller`（`internal/config/poll.go`）、`Server.PollConfig()` / `Server.reload()` / `Server.ReloadConfig()` / `Server.SaveConfig()`（`internal/server/reload.go`、`save.go`）；`POST /admin/config/reload` 只收 POST，校验失败回 400。
+- **校验失败**：保留旧快照继续服务，日志打 warn，接口返回 400 并带上完整错误列表；同时把**最后一次成功生效那份文件的原始字节**吐进进程工作目录的 **`config.inuse.json`**（固定名、覆盖写，只留最近一次证据），让操作者拿真实基线去对照自己改坏的那份。首次加载就失败时不存在「正在使用的配置」，不落文件。生效状态里的 `proxy` 只在成功时更新——被拒绝的新配置不改变「正在用什么」。
 - **不刷屏**：同一份坏内容只判一次、只落一份证据（按内容哈希去重）——轮询下这条是必需品，没有它每个周期都会重复拒绝一遍；文件消失之类的故障也只上报一次，重新读到完整内容后复位。
-- 拒绝记录同时进监控：overview 的 `routes.last_error` / `last_dump` / `dumps`，页头那行变警示色并把原因全文放在悬停提示里（见 [monitoring.md](monitoring.md)）。
+- 拒绝记录同时进监控：overview 的 `config.last_error` / `last_dump` / `dumps`，页头那行变警示色并把原因全文放在悬停提示里，设置面板顶部也逐条列出（见 [monitoring.md](monitoring.md)）。
 
 ## 8. WebUI 与文件的契约
 
-> **状态**：本节描述的是**写接口的设计稿，代码尚未实现**。当前代码只提供只读监控（`/admin/`、`/admin/api/overview`、`/admin/api/catalog`，见 [monitoring.md](monitoring.md)）与既有的 `POST /admin/routes/reload`；下面的 `GET/PUT /admin/routes` 与 `/admin/routes/validate` 未落地。
+> **状态**：已实现。面板在监控页顶栏唯一的齿轮按钮里（结构化表单，不是 JSON 文本编辑器），下面是它背后的接口。
 
-写操作一律**整份 PUT**，不做增量 patch：
+写操作一律**整份 PUT**，不做增量 patch，也**不做乐观锁**：
 
 | 接口 | 语义 |
 |---|---|
-| `GET /admin/routes` | 返回文件内容 + 校验结果 + 当前 `etag`（内容 sha256） |
-| `PUT /admin/routes` | 请求头带 `If-Match: <etag>`；校验通过才落盘（写完由第 7 节的周期检查自动生效），返回新 `etag`；不匹配返回 412 |
-| `POST /admin/routes/validate` | 只校验不落盘，供表单实时提示 |
+| `GET /admin/config` | 返回**当前生效**那份文件的原始内容（`{path, content}`）+ `Allow: GET, HEAD, PUT`。刻意不是「磁盘那份」：磁盘上可能正躺着一份被拒绝的新内容，表单要从能服务的基线出发 |
+| `PUT /admin/config` | 请求体 `{"content": "<整份 JSON 文本>"}`，上限 1 MiB。校验通过 → 备份 → 原子落盘 → 立即应用，返回 `{path, mounts, proxy}`；校验不过返回 400 并列出**全部**定位错误（磁盘一字节不动）；落盘或应用失败返回 500（含服务端原文，例如只读挂载的 `read-only file system`） |
+| `GET /admin/config/default` | 出厂那份（`{path, content}`），供面板「加载默认配置」填表，**不自动保存** |
+| `POST /admin/config/reload` | 人工立即重读并应用，返回纯文本生效挂载点数 |
 
-落盘方式固定：
+没有 `etag` / `If-Match`：两个页面同时编辑就是后保存的赢，退路是同目录那份 `config.json.bak`（只留一版）。这是有意的取舍——乐观锁要引入「磁盘比界面新」这一类需要向用户解释的状态，而这份配置的写者本来就是一两个人。
 
-1. 写 `routes.json.tmp`（同目录，权限 0644）
-2. `fsync` 文件 → `rename` 覆盖 `routes.json` → `fsync` 目录
-3. 覆盖前把旧文件复制为 `routes.json.bak`（只留一版）
+落盘方式固定（`Server.writeConfig`）：
 
-这样断电/崩溃时文件要么是旧的、要么是新的，不会出现半份 JSON。`etag` 用内容 sha256，能同时挡住"两个页面同时编辑"和"手工改了文件但界面还开着"两种覆盖。
+1. 覆盖前把**旧文件**复制为 `config.json.bak`（只留一版；旧文件本就不存在时跳过——首次创建失败不该留下一个自锁的 `.bak`）
+2. 写 `config.json.tmp`（同目录，权限 0644）
+3. `fsync` 文件 → `rename` 覆盖 `config.json` → `fsync` 目录；任一步失败清掉 `.tmp` 并报错
+
+这样断电/崩溃时文件要么是旧的、要么是新的，不会出现半份 JSON。目录必须可写：`rename` 是目录操作，只给文件写权限不够（容器里 `/data/conf` 已 chown 给运行用户）。
+
+错误口径与其余接口一致：`text/plain` 英文原文，不用 200 假装成功，不把 500 伪装成 400。
 
 ## 9. 与缓存的关系
 
@@ -170,15 +184,16 @@ routes.json: mounts[3].upstreams: at least one upstream is required
 
 ## 10. 迁移（人工动作）
 
-代码不读任何配置文件，也不做自动转换、导出、回退或双读（见 AGENTS.md）：
+代码不读旧格式，也不做自动转换、导出、回退或双读（见 AGENTS.md）：
 
-- 原来写在 `config.yaml` 里的运行参数逐项改写成同名环境变量，然后**删掉那个文件**：`listen` → `PIPEVINE_LISTEN`、`cache_dir` → `PIPEVINE_CACHE_DIR`、`cache_total_bytes` → `PIPEVINE_CACHE_TOTAL_BYTES`、`metadata_ttl` → `PIPEVINE_METADATA_TTL`、`fallback_cooldown` → `PIPEVINE_FALLBACK_COOLDOWN`、`upstream_header_timeout` → `PIPEVINE_UPSTREAM_HEADER_TIMEOUT`、`upstream_idle_timeout` → `PIPEVINE_UPSTREAM_IDLE_TIMEOUT`（`bandwidth` 与回源代理本来就是环境变量，不变）。
-- yaml 里还留着 `mounts` 段 → 直接删掉，内容按本文契约手抄进 `routes.json`；代码不认识那个文件，留着也不会被读到，缺 `routes.json` 就是启动失败。
+- 原来写在 `config.yaml` 里的运行参数逐项改写成同名环境变量，然后**删掉那个文件**：`listen` → `PIPEVINE_LISTEN`、`cache_dir` → `PIPEVINE_CACHE_DIR`、`cache_total_bytes` → `PIPEVINE_CACHE_TOTAL_BYTES`、`metadata_ttl` → `PIPEVINE_METADATA_TTL`、`fallback_cooldown` → `PIPEVINE_FALLBACK_COOLDOWN`、`upstream_header_timeout` → `PIPEVINE_UPSTREAM_HEADER_TIMEOUT`、`upstream_idle_timeout` → `PIPEVINE_UPSTREAM_IDLE_TIMEOUT`（`bandwidth` 本来就是环境变量）。
+- 原来的 `routes.json` → 重命名成 `config.json`，把原本的顶层 `mounts` 整段包进 `routes` 板块，原来 `PIPEVINE_PROXY` 的值写进 `proxy` 板块；然后**删掉旧的 `routes.json`**、从环境里去掉 `PIPEVINE_PROXY`（改用 `PIPEVINE_CONFIG` 指新文件）。代码不认 `routes.json`，也不读 `PIPEVINE_PROXY`，留着不会被读到，缺 `config.json` 就是启动失败。
+- yaml 里还留着 `mounts` 段 → 直接删掉，内容按本文契约手抄进 `config.json`。
 - 旧缓存目录不迁移、不改名：`mount` 或上游 `name` 变了就是新目录，旧目录留给人处理。
 
 ## 11. 当前配置：六个挂载点
 
-实际映射只写在仓库根的 [`routes.json`](../routes.json)，本文不再重复其内容，避免文档与配置两份漂移。
+实际映射只写在仓库根的 [`config.json`](../config.json)，本文不再重复其内容，避免文档与配置两份漂移。
 
 六个挂载点：pip 两个（`/pip/pypi/`、`/pip/pytorch/`），apt 四个（`/apt/ubuntu/`、`/apt/debian/`，以及 22.04 的 `/apt/nvidia-cuda-2204/` 与 24.04 的 `/apt/nvidia-cuda-2404/`，两套 CUDA 包不能混用）。pip 的 base 写到**索引页根**，客户端 URL 因此不含 `simple/`、`whl/`；apt 的 base 仍是仓库根（`deb` URI 就是它）。
 
@@ -186,13 +201,16 @@ routes.json: mounts[3].upstreams: at least one upstream is required
 
 | 文件 | 改动 |
 |---|---|
-| `internal/config/routes.go`（新增） | `routes.json` 结构体、解码与全量校验、JSON Pointer 报错、`DeriveID` |
-| `internal/config/env.go`（新增） | 运行参数全部来自 `PIPEVINE_*`，flag 一次性覆盖（`Overrides`），错误按变量名一次报完 |
-| `internal/config/config.go` | `Load(overrides)`：环境变量取运行参数，挂载点全部来自 routes.json；无配置文件 |
-| `internal/config/poll.go`（新增） | `Poller`：每 `RoutesPoll` 重读路径，连续两轮内容一致才交付 |
-| `internal/server/routes.go`（新增） | 唯一的 `reload` 路径、`markLoaded`、拒绝时把生效配置吐成固定名 `routes.inuse.json`、监控用的 `RoutesState` |
-| `internal/server/server.go` | 路由表改为可原子替换的快照；`ReloadRoutes()` 与 `POST /admin/routes/reload` |
-| `cmd/pipevine/main.go` | `-routes` 等覆盖 flag、`SIGHUP` 处理、`srv.PollRoutes()`、`-dump` 打印路由来源 |
+| `internal/config/file.go` | `config.json` 两个板块的结构体、解码与全量校验（`ParseFile`）、板块前缀报错、`DeriveID`、`ProxyDisplay`、出厂路径 `FactoryConfigPath` |
+| `internal/config/env.go` | 运行参数全部来自 `PIPEVINE_*`，flag 一次性覆盖（`Overrides`），错误按变量名一次报完 |
+| `internal/config/config.go` | `Load(overrides)` 返回 `(Config, *File, error)`：环境变量取运行参数，挂载点与代理全部来自 config.json |
+| `internal/config/poll.go` | `Poller`：每 `ConfigPoll` 重读路径，连续两轮内容一致才交付 |
+| `internal/server/reload.go` | 唯一的 `reload` 路径、`markLoaded`、拒绝时把生效配置吐成固定名 `config.inuse.json`、监控用的 `ConfigState()` |
+| `internal/server/save.go` | `ReadConfig` / `ReadFactoryConfig` / `SaveConfig`（校验 → 备份 → 原子写 → 应用，全程握 `reloadMu`） |
+| `internal/server/server.go` | 路由表与代理改为可原子替换的快照（`applyMounts(mounts, proxy)`） |
+| `internal/admin/config.go` | `GET/PUT /admin/config`、`GET /admin/config/default` 的 HTTP 层与状态码分类 |
+| `internal/admin/page.html` | 顶栏齿轮入口 + 设置面板（结构化表单、定位标红、保存结果） |
+| `cmd/pipevine/main.go` | `-config` 等覆盖 flag、`SIGHUP` 处理、`srv.PollConfig()`、`-dump` 打印配置来源与生效代理 |
 | `config.yaml` | 已删除（运行参数全部改走 `PIPEVINE_*`，见第 10 节的人工动作） |
 
 ## 13. 本期不做
@@ -200,5 +218,6 @@ routes.json: mounts[3].upstreams: at least one upstream is required
 - 源站健康探测与自动降级（现有冷却窗口已够）
 - 权重 / 随机 / 并发竞速（出口带宽稀缺，见 design.md 2.3）
 - WebUI 的历史版本管理（只留 `.bak` 一版）
-- 路由写接口（`GET/PUT /admin/routes`、`/admin/routes/validate`）与缓存清理操作
-- 多实例共享同一 `routes.json` 的分布式一致性（单机单写者假设）
+- 缓存清理操作（面板只改配置）
+- JSON 文本编辑器形态（面板是结构化表单；要文本编辑就直接改文件，热加载同样吃进）
+- 多实例共享同一 `config.json` 的分布式一致性（单机单写者假设，不做 etag / 乐观锁）

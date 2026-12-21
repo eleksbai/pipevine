@@ -1,8 +1,8 @@
-// Package admin 提供只读监控后台。
+// Package admin 提供监控后台与配置读写接口。
 //
 // 与数据面共用同一个监听端口，挂在 /admin/ 下；另在根路径提供 /llms.txt 与
-// /capabilities.txt 供 AI 读取。后台只读：除已有的 POST /admin/routes/reload
-// 之外不接受任何写操作，也不参与缓存主路径。
+// /capabilities.txt 供 AI 读取。统计接口只读；config 一组端点可整份读写 config.json
+// （见 config.go），进程不做接入限制，能连到端口即可信。
 package admin
 
 import (
@@ -30,16 +30,18 @@ type Info struct {
 	CacheTotalBytes int64
 	Bandwidth       int64
 	StartedAt       time.Time
-	Routes          RoutesState
+	Config          ConfigState
 }
 
-// RoutesState 是路由文件（routes.json）的生效状态：什么时候生效的、当前是哪一份、
-// 最近一次被拒绝的原因与落盘证据。由 server 提供，随热重载整体替换。
-type RoutesState struct {
+// ConfigState 是配置文件（config.json）的生效状态：什么时候生效的、当前是哪一份、
+// 出厂那份在哪、正在生效的回源代理、最近一次被拒绝的原因与落盘证据。由 server 提供，随热重载整体替换。
+type ConfigState struct {
 	Path         string    `json:"path"`
+	FactoryPath  string    `json:"factory_path"`
 	LoadedAt     time.Time `json:"loaded_at"`
 	SHA256       string    `json:"sha256"`
 	PollInterval string    `json:"poll_interval"`
+	Proxy        string    `json:"proxy"`
 	LastError    string    `json:"last_error,omitempty"`
 	LastDump     string    `json:"last_dump,omitempty"`
 	Dumps        int       `json:"dumps"`
@@ -65,11 +67,14 @@ type Source interface {
 	Info() Info
 	Mounts() []Mount
 	Tracker() *stats.Tracker
-	ReloadRoutes() error
+	ReloadConfig() error
+	ReadConfig() (ConfigDoc, error)
+	ReadFactoryConfig() (ConfigDoc, error)
+	SaveConfig(raw []byte) (ConfigSave, error)
 	Log() *slog.Logger
 }
 
-// Handler 服务监控页与只读接口。
+// Handler 服务监控页、只读统计接口与配置读写接口。
 type Handler struct {
 	src    Source
 	counts *countsCache
@@ -160,7 +165,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.serveAccess(w, r)
 	case p == "/admin/api/catalog":
 		h.serveCatalog(w, r)
-	case p == "/admin/routes/reload":
+	case p == "/admin/config":
+		h.serveConfig(w, r)
+	case p == "/admin/config/default":
+		h.serveConfigDefault(w, r)
+	case p == "/admin/config/reload":
 		h.serveReload(w, r)
 	case p == "/llms.txt":
 		h.serveLlms(w, r)
@@ -194,7 +203,7 @@ type Overview struct {
 	CacheDir        string           `json:"cache_dir"`
 	CacheTotalBytes int64            `json:"cache_total_bytes"`
 	Bandwidth       int64            `json:"bandwidth"`
-	Routes          RoutesState      `json:"routes"`
+	Config          ConfigState      `json:"config"`
 	Disk            DiskView         `json:"disk"`
 	Totals          Totals           `json:"totals"`
 	Mounts          []MountView      `json:"mounts"`
@@ -297,7 +306,7 @@ func (h *Handler) serveOverview(w http.ResponseWriter, r *http.Request) {
 		CacheDir:        info.CacheDir,
 		CacheTotalBytes: info.CacheTotalBytes,
 		Bandwidth:       info.Bandwidth,
-		Routes:          info.Routes,
+		Config:          info.Config,
 		Disk:            disk,
 		Clients:         snap.Clients,
 		Downloads:       snap.Downloads,
@@ -553,14 +562,14 @@ func (h *Handler) serveReload(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusMethodNotAllowed, "reload accepts POST only")
 		return
 	}
-	// 拒绝原因已由 reload 记录并落盘（routes.inuse.json 证据），这里只回给调用方，不重复打日志。
-	if err := h.src.ReloadRoutes(); err != nil {
-		httpx.Error(w, http.StatusBadRequest, "routes rejected:\n%v", err)
+	// 拒绝原因已由 reload 记录并落盘（config.inuse.json 证据），这里只回给调用方，不重复打日志。
+	if err := h.src.ReloadConfig(); err != nil {
+		httpx.Error(w, http.StatusBadRequest, "config rejected:\n%v", err)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write([]byte("reloaded " + strconv.Itoa(len(h.src.Mounts())) + " mounts\n"))
+	_, _ = w.Write([]byte("reloaded config: " + strconv.Itoa(len(h.src.Mounts())) + " mounts\n"))
 }
 
 // allowGet 限制只读接口只接受 GET / HEAD。

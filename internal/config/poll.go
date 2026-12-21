@@ -1,4 +1,4 @@
-// routes.json 的内容轮询：定期按路径重读，稳定且与上次不同才交给调用方应用。
+// config.json 的内容轮询：定期按路径重读，稳定且与上次不同才交给调用方应用。
 //
 // 不用文件监听：watch 描述符会随目录被替换而失效、inotify 在 NFS 上根本不投递、
 // 单文件 bind mount 跨不进容器的事件——任何一种都让「自动重载」静默失灵，而进程看起来完全健康。
@@ -16,9 +16,9 @@ import (
 	"time"
 )
 
-// RoutesPoll 是内容检查周期。读的是几 KB 的小文件（常驻页缓存），1 秒一次的成本可忽略；
+// ConfigPoll 是内容检查周期。读的是几 KB 的小文件（常驻页缓存），1 秒一次的成本可忽略；
 // 它同时是稳定判据的采样间隔——一次保存与下一次检查之间只要隔得开，就读不到中间态。
-const RoutesPoll = time.Second
+const ConfigPoll = time.Second
 
 // Poller 按 Path 定期检查内容，稳定且与上次已交付的不同才调 OnContent。
 //
@@ -35,9 +35,9 @@ type Poller struct {
 }
 
 // Run 阻塞运行直到 ctx 结束。任何故障都不让它退出：某一轮读不到只是「这一轮没有新配置」，
-// 转发面必须照常工作——这也是保留 SIGHUP 与 POST /admin/routes/reload 的理由。
+// 转发面必须照常工作——这也是保留 SIGHUP 与 POST /admin/config/reload 的理由。
 func (p *Poller) Run(ctx context.Context) {
-	tick := time.NewTicker(RoutesPoll)
+	tick := time.NewTicker(ConfigPoll)
 	defer tick.Stop()
 	for {
 		select {
@@ -74,7 +74,7 @@ func (p *Poller) check() {
 func (p *Poller) read() ([]byte, string, error) {
 	raw, err := os.ReadFile(p.Path)
 	if err != nil {
-		return nil, "", fmt.Errorf("read routes file %s: %w", p.Path, err)
+		return nil, "", fmt.Errorf("read config file %s: %w", p.Path, err)
 	}
 	return raw, fmt.Sprintf("%x", sha256.Sum256(raw)), nil
 }

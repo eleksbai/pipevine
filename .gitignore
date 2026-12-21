@@ -11,7 +11,9 @@ dist/
 /cache/
 /logs/
 # 校验失败时吐出的「当前生效配置」证据
-/routes.inuse.json
+/config.inuse.json
+# 网页保存配置前的上一版
+/config.json.bak
 /logs/
 *.pid
 *.log

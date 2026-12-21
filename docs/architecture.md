@@ -1,17 +1,17 @@
 # Pipevine 架构说明
 
-状态：与当前代码一致（pip、apt、只读监控后台已实现；npm / go / docker 未实现）。
+状态：与当前代码一致（pip、apt、监控后台与配置在线编辑 / 热更新已实现；npm / go / docker 未实现）。
 
 本文只记**架构层面的固定选择**与它们的代价，不描述某个协议怎么实现。设计决策的完整记录见 [design.md](design.md)，缓存布局见 [cache.md](cache.md)，路由契约见 [routing.md](routing.md)。
 
 ## 1. 形态：一个 Go 进程、一个静态二进制、一个容器
 
 - Go 1.25，**只用标准库，零第三方依赖**
-- 数据面、只读监控后台、路由热重载都在同一进程、同一端口（默认 `:6181`）
-- 构建：`CGO_ENABLED=0` 静态编译，单阶段 `alpine:3.24` 只放二进制与一份默认 `routes.json`（运行参数写在镜像的 `ENV` 里），镜像内不含 go 工具链
-- 运行时只需要一个数据卷（缓存目录）
+- 数据面、监控后台（含配置在线编辑）、配置热重载都在同一进程、同一端口（默认 `:6181`）
+- 构建：`CGO_ENABLED=0` 静态编译，单阶段 `alpine:3.24` 只放二进制与**两份 `config.json`**（出厂那份烧在 `/app/config.json`，运行那份在配置卷 `/data/conf/config.json`；运行参数写在镜像的 `ENV` 里），镜像内不含 go 工具链
+- 运行时只需要两个卷：缓存目录 + 配置目录（配置卷必须可写，网页保存要 `rename`）
 
-因此：部署 = 一个镜像 + 一个卷；改路由 = 直接编辑 `routes.json`（进程按周期重读并校验生效，最长等两个周期），要立刻生效就 `kill -HUP` / `POST /admin/routes/reload`；改运行参数 = 换 `PIPEVINE_*` 环境变量后重启。没有 sidecar、没有外部服务、没有迁移脚本。
+因此：部署 = 一个镜像 + 两个卷；改路由与回源代理 = 监控页顶栏齿轮打开设置面板保存，或直接编辑运行那份 `config.json`（进程按周期重读并校验生效，最长等两个周期），要立刻生效就 `kill -HUP` / `POST /admin/config/reload`；改运行参数 = 换 `PIPEVINE_*` 环境变量后重启。没有 sidecar、没有外部服务、没有迁移脚本。
 
 ## 2. 持久化：只有文件系统，没有数据库
 
@@ -48,7 +48,7 @@
 
 ## 4. 安全：不设安全边界
 
-- 无认证、无授权、无 token、无审计；数据面与 `/`、`/admin/` 同端口、同样不鉴权
+- 无认证、无授权、无 token、无审计；数据面与 `/`、`/admin/`（含配置的读写接口）同端口、同样不鉴权
 - 不加密：对外只监听 HTTP，不做 TLS 终止、不签发证书、不做 MITM 解密
 - 前提假设：能连到端口即可信（[design.md](design.md) 第 1 节）。凭据风险由部署方的网络边界承担（内网/公网由部署决定）
 
@@ -57,7 +57,7 @@
 - 缓存键合法性（拒绝 `..`、绝对路径、`_tmp` 前缀）：防的是把挂载点外的文件当成缓存发出去
 - pip 文件回源白名单（只允许出现在索引页里的 URL）：防的是拿客户端拼的 URL 去回源
 
-代价如实写：任何能访问 `6181` 的主机都能读全量缓存、能触发 reload。上游内容的完整性由上游自己保证（pip 的 `#sha256=` 片段、apt 的 GPG 签名链、npm 的 `integrity`），代理只做字节透传，不校验、不改写哈希。
+代价如实写：任何能访问 `6181` 的主机都能读全量缓存、能触发 reload，还能 `PUT /admin/config` 整份改写 `config.json` 并让新挂载点与回源代理立即生效（回源代理一旦可写，缓存就变成向任意主机转发流量的中转站——这是「能连到端口即可信」这条前提的直接推论，不是漏洞）。上游内容的完整性由上游自己保证（pip 的 `#sha256=` 片段、apt 的 GPG 签名链、npm 的 `integrity`），代理只做字节透传，不校验、不改写哈希。
 
 ## 5. 兼容性：只服务当前版本
 
@@ -78,19 +78,19 @@
 | 多进程拆分（后台独立服务） | 单容器交付，进程间通信的复杂度换不来隔离收益 |
 | 通用 HTTP 正向代理 | 只服务已配置的索引与仓库 |
 | 跨上游去重 | 换挂载点级隔离与独立淘汰 |
-| 写操作（除既有 reload） | 数据面只读，监控后台只读 |
+| 除配置以外的写操作 | 数据面只读；监控后台只写 `config.json`（整份覆写，见 [routing.md](routing.md) 第 8 节），不清缓存、不删对象 |
 
 ## 7. 责任划分
 
 | 层 | 包 | 只做这件事 |
 |---|---|---|
 | 入口 | `cmd/pipevine` | 参数、优雅退出、`-dump` 干跑 |
-| 配置 | `internal/config` | 校验并产出挂载点表，失败即退出非 0 |
-| 路由 | `internal/server` | 长前缀匹配、监控页分发、热重载 |
+| 配置 | `internal/config` | 解析运行参数与 `config.json`（挂载点表 + 回源代理），校验并产出，失败即退出非 0 |
+| 路由 | `internal/server` | 长前缀匹配、监控页分发、热重载、配置保存写盘 |
 | 协议 | `internal/pip`、`internal/apt` | 路径语义、索引改写、可变/不可变判定 |
 | 取数 | `internal/upstream`、`internal/fetch` | 主备选择与冷却、单飞合并、边下边发、磁盘扇出 |
 | 存储 | `internal/cache` | 原子落盘、元数据旁文件、配额淘汰 |
-| 可观测 | `internal/stats`、`internal/admin`、`internal/httpx`、`internal/logging` | 进程内统计、只读后台、访问日志 |
+| 可观测 | `internal/stats`、`internal/admin`、`internal/httpx`、`internal/logging` | 进程内统计、监控后台与配置接口、访问日志 |
 
 一次请求的路径：
 
@@ -103,8 +103,8 @@ client → server（路由）→ pip/apt（协议语义）
 
 ## 8. 关键事实（改代码前先对一遍）
 
-- `routes.json`（仓库根）是「客户端路径前缀 ↔ 上游源站」的**唯一**来源；运行参数只来自 `PIPEVINE_*` 环境变量（同名 flag 一次性覆盖），**没有配置文件**。
-- 路由查找顺序：`-routes` > `PIPEVINE_ROUTES` > `./routes.json`。
+- `config.json` 的 `routes` 板块是「客户端路径前缀 ↔ 上游源站」的**唯一**来源，`proxy` 板块是回源代理的唯一来源；运行参数只来自 `PIPEVINE_*` 环境变量（同名 flag 一次性覆盖），**除此之外没有别的配置文件**。
+- 配置查找顺序：`-config` > `PIPEVINE_CONFIG` > `./config.json`（冻结的是**路径**，内容走热重载）。出厂那份固定在镜像的 `/app/config.json`，不随 flag / env 变。
 - 上游 `url` 是 baseUrl：pip 写到上游索引根（`https://pypi.org/simple/`），apt 写仓库根。
 - 缓存布局 `<cache_dir>/<协议>/<mount 去协议首段>/`，改 `mount` 或上游 `name` 等于换目录。
-- 热重载由**内容轮询**完成：每 `RoutesPoll`（1s）按路径重读 `routes.json`，连续两轮内容一致才认为写完（挡住 truncate→写入 的中间态），然后校验、原子换表。不做文件监听——watch 会随目录替换静默失效、在 NFS 与单文件 bind mount 上收不到事件。`SIGHUP` 与 `POST /admin/routes/reload` 是人工立即触发，三条路径汇进同一个 `Server.reload()`。校验失败保留旧表、返回原因，并把最后一次生效那份的原始字节吐成固定名 `routes.inuse.json`。运行参数启动即冻结，改它们要重启。
+- 生效由**内容轮询**兜底：每 `ConfigPoll`（1s）按路径重读 `config.json`，连续两轮内容一致才认为写完（挡住 truncate→写入 的中间态），然后校验、原子换表。不做文件监听——watch 会随目录替换静默失效、在 NFS 与单文件 bind mount 上收不到事件。`SIGHUP`、`POST /admin/config/reload` 与设置面板的保存是人工立即触发，四条路径串在同一个 `reloadMu` 上、汇进同一个 `Server.reload()`。校验失败保留旧表、返回原因，并把最后一次生效那份的原始字节吐成固定名 `config.inuse.json`；网页保存则是「先校验、后写盘」（`.bak` → `.tmp` → fsync → rename → 目录 fsync），校验不过磁盘一个字节都不动。运行参数启动即冻结，改它们要重启。

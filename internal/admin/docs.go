@@ -13,7 +13,7 @@ import (
 )
 
 // serveLlms 输出面向客户端 Agent 的接入说明：只写用途、配置方法与使用提示。
-// 挂载点与命令按当前生效的 routes.json 动态生成；服务端自己的配置与内部机制
+// 挂载点与命令按当前生效的 config.json 动态生成；服务端自己的配置与内部机制
 // 不写在这里——客户端用不到，写多了只会稀释真正要紧的几条规则。
 func (h *Handler) serveLlms(w http.ResponseWriter, r *http.Request) {
 	if !allowGet(w, r) {
@@ -116,14 +116,16 @@ func (h *Handler) serveCapabilities(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&b, "listen=%s\n", info.Listen)
 	fmt.Fprintf(&b, "cache_dir=%s\n", info.CacheDir)
 	fmt.Fprintf(&b, "cache_total_bytes=%d\n", info.CacheTotalBytes)
-	b.WriteString("runtime_params=env:PIPEVINE_* (no config file; same-name flags override per value)\n")
-	// 拒绝原因可能多行，这里只给单行摘要，全文在 overview 的 routes.last_error。
-	fmt.Fprintf(&b, "routes_file=%s routes_reload=poll routes_stability=two_consecutive_reads routes_poll_interval=%s routes_loaded_at=%s routes_sha256=%s\n",
-		info.Routes.Path, info.Routes.PollInterval,
-		info.Routes.LoadedAt.UTC().Format(time.RFC3339), info.Routes.SHA256)
-	if info.Routes.LastError != "" {
-		fmt.Fprintf(&b, "routes_last_rejected=true dumps=%d in_use_dump=%s\n",
-			info.Routes.Dumps, info.Routes.LastDump)
+	b.WriteString("runtime_params=env:PIPEVINE_* (frozen at start; same-name flags override per value)\n")
+	fmt.Fprintf(&b, "config_file=config.json factory_path=%s sections=routes,proxy reload=poll stability=two_consecutive_reads\n",
+		info.Config.FactoryPath)
+	// 拒绝原因可能多行，这里只给单行摘要，全文在 overview 的 config.last_error。
+	fmt.Fprintf(&b, "config_path=%s config_poll_interval=%s config_loaded_at=%s config_sha256=%s config_proxy=%s\n",
+		info.Config.Path, info.Config.PollInterval,
+		info.Config.LoadedAt.UTC().Format(time.RFC3339), info.Config.SHA256, info.Config.Proxy)
+	if info.Config.LastError != "" {
+		fmt.Fprintf(&b, "config_last_rejected=true dumps=%d in_use_dump=%s\n",
+			info.Config.Dumps, info.Config.LastDump)
 	}
 	fmt.Fprintf(&b, "uptime_seconds=%d\n", int64(time.Since(info.StartedAt).Seconds()))
 	fmt.Fprintf(&b, "mounts=%d\n", len(mounts))
@@ -143,7 +145,10 @@ func (h *Handler) serveCapabilities(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("endpoint=GET /admin/api/catalog content_type=application/json auth=none read_only=true params=mount\n")
 	b.WriteString("endpoint=GET /llms.txt content_type=text/plain auth=none read_only=true\n")
 	b.WriteString("endpoint=GET /capabilities.txt content_type=text/plain auth=none read_only=true\n")
-	b.WriteString("endpoint=POST /admin/routes/reload content_type=text/plain auth=none write=true semantics=reload_routes_json\n")
+	b.WriteString("endpoint=POST /admin/config/reload content_type=text/plain auth=none write=true semantics=reload_config_json\n")
+	b.WriteString("endpoint=GET /admin/config content_type=application/json auth=none read_only=true returns=in_use_config_bytes\n")
+	b.WriteString("endpoint=PUT /admin/config content_type=application/json auth=none write=true semantics=validate_then_atomic_overwrite_then_apply body_limit_bytes=1048576\n")
+	b.WriteString("endpoint=GET /admin/config/default content_type=application/json auth=none read_only=true returns=factory_config_json\n")
 	b.WriteString("cache_state_header=X-Pipevine-Cache values=hit,miss,stale,bypass semantics=request_judgment\n")
 	b.WriteString("task_states_process=running,refetching,revalidating,waiting,bypassing,stale_serving\n")
 	b.WriteString("task_states_terminal=hit,hit_revalidated,miss_fetched,served_stale,bypass,upstream_error,not_found,local_error,client_abort,bad_request\n")

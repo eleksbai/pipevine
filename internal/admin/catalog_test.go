@@ -17,18 +17,27 @@ import (
 )
 
 type fakeSource struct {
-	mounts []Mount
-	dir    string
+	mounts  []Mount
+	dir     string
+	doc     ConfigDoc  // ReadConfig 的答案：当前生效那份
+	factory ConfigDoc  // ReadFactoryConfig 的答案：出厂那份
+	save    ConfigSave // SaveConfig 的成功结果
+	saveErr error      // SaveConfig 的失败结果
 }
 
 func (f fakeSource) Info() Info {
 	return Info{Listen: ":0", CacheDir: f.dir, StartedAt: time.Now()}
 }
 
-func (f fakeSource) Mounts() []Mount         { return f.mounts }
-func (f fakeSource) Tracker() *stats.Tracker { return nil }
-func (f fakeSource) ReloadRoutes() error     { return nil }
-func (f fakeSource) Log() *slog.Logger       { return slog.New(slog.DiscardHandler) }
+func (f fakeSource) Mounts() []Mount                       { return f.mounts }
+func (f fakeSource) Tracker() *stats.Tracker               { return nil }
+func (f fakeSource) ReloadConfig() error                   { return nil }
+func (f fakeSource) Log() *slog.Logger                     { return slog.New(slog.DiscardHandler) }
+func (f fakeSource) ReadConfig() (ConfigDoc, error)        { return f.doc, nil }
+func (f fakeSource) ReadFactoryConfig() (ConfigDoc, error) { return f.factory, nil }
+func (f fakeSource) SaveConfig(raw []byte) (ConfigSave, error) {
+	return f.save, f.saveErr
+}
 
 // TestCatalogTruncatesNewest 校验 catalog 的两条口径：列表按最近访问降序截断到
 // catalogLimit，而计数始终是全量——否则页面上的「包总数」会随截断一起变小。

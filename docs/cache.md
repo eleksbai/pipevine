@@ -226,10 +226,10 @@ pip install --index-url http://127.0.0.1:6181/pip/pytorch/cu130/ --trusted-host 
 
 1. 键 = `cu130/torch@index/official/index.html`，`.pvmeta.fetched_at` 在新鲜窗口内 → 读磁盘上的**上游原文**流式改写返回，不碰任何版本目录；
 2. 窗口已过 → 发条件请求（`If-None-Match` / `If-Modified-Since`）；304 只刷 `fetched_at`，200 则边写 `_tmp` 边替换原文；按主流 CDN 的做法，这一步放后台做（serve-stale-while-revalidate），同页单飞合并，客户端不等；
-3. 回源失败 → 看该挂载点在 `routes.json` 里的 `stale_on_error`：默认 `false` 直接回 502 告知上游异常；置 `true` 才返回本地陈旧副本（`X-Pipevine-Cache: stale`，日志终态记 `served_stale`）。**当前代码尚未按此字段分支**：有陈旧副本就返回；真实失败（本地无副本）终态记 `upstream_error`；
+3. 回源失败 → 看该挂载点在 `config.json` 里的 `routes.mounts[i].stale_on_error`：默认 `false` 直接回 502 告知上游异常；置 `true` 才返回本地陈旧副本（`X-Pipevine-Cache: stale`，日志终态记 `served_stale`）。**当前代码尚未按此字段分支**：有陈旧副本就返回；真实失败（本地无副本）终态记 `upstream_error`；
 4. 对客户端的 `Cache-Control` 由本服务给出且不长于本地窗口。
 
-窗口来自 `routes.json` 的 `index_ttl`，不写则跟随上游 `Cache-Control`（实测两家都是 `max-age=600`），上游没发头时兜底 `5m`。详见 [index-url-simple.md](index-url-simple.md) 第 8 节。
+窗口来自 `config.json` 的 `routes.mounts[i].index_ttl`，不写则跟随上游 `Cache-Control`（实测两家都是 `max-age=600`），上游没发头时兜底 `5m`。详见 [index-url-simple.md](index-url-simple.md) 第 8 节。
 
 **文件页** `/pip/pytorch/cu130/torch-2.9.0+cu130-cp312-…whl`：
 

@@ -1,4 +1,4 @@
-# 构建上下文要包含 ./pipevine 产物与两份配置；缓存、日志不进上下文。
+# 构建上下文只要 ./pipevine 产物与 config.json（镜像里 COPY 两次）；缓存、日志、运行期证据不进上下文。
 # 不带斜杠的模式会递归匹配（如 pipevine 会误伤 cmd/pipevine/），这里一律写根路径。
 /.git
 /.idea
