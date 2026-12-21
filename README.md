@@ -57,18 +57,18 @@ go build -o pipevine ./cmd/pipevine
 
 ```bash
 ./build.sh                      # 编译 + 打 pipevine:当天日期 与 pipevine:latest
-mkdir -p conf && chown 1000:1000 conf    # 先备好：bind mount 的宿主目录必须容器用户可写
 docker run -d --name pipevine -p 6181:6181 \
-  -v "$PWD/conf:/data/conf" -e PIPEVINE_CONFIG=/data/conf/config.json \
-  -v pipevine-cache:/data/cache \
+  -v pipevine-data:/data \
   --restart unless-stopped \
   --log-opt max-size=20m --log-opt max-file=3 \
   pipevine:latest
 ```
 
-不挂配置目录也能跑：镜像里已经打了**两份** `config.json`——出厂件 `/app/config.json`（进程从不写它，页面「加载默认配置」的来源）与运行件 `/data/conf/config.json`（`PIPEVINE_CONFIG` 指向它，网页保存写这里）。挂 `pipevine-conf:/data/conf` 或宿主目录只是让在线改动跨容器重建留住；命名卷首次挂载会从镜像里那份种子初始化。
+只有一个数据卷，装在 `/data`，卷内两个目录：`cache/` 是缓存，`conf/config.json` 是运行件。命名卷首次挂载会从镜像里那份种子初始化，所以什么都不用预先准备。
 
-仓库根的 [docker-compose.yaml](docker-compose.yaml) 是同一套东西的 compose 写法（缓存与配置各一个命名卷）。用 compose 部署就 `docker compose up -d`；换端口、加 `PIPEVINE_*` 都只改那个文件。想让配置回到出厂值：`docker compose down -v` 再 `up -d`，或在页面里点「加载默认配置」后保存。
+不挂卷也能跑：镜像里打了**两份** `config.json`——出厂件 `/app/config.json`（进程从不写它，页面「加载默认配置」的来源）与运行件 `/data/conf/config.json`（`PIPEVINE_CONFIG` 指向它，网页保存写这里），没卷时运行件就落在容器可写层，`docker rm` 容器即丢。挂 `pipevine-data:/data` 是为了让缓存和在线改动跨容器重建留住；想直接看宿主上的文件就 bind mount 一个目录（`-v "$PWD/data:/data"`），但**要自己备好 `$PWD/data/conf/config.json` 并 chown -R 1000:1000**——bind mount 不拿镜像种子，缺文件进程直接退出。
+
+仓库根的 [docker-compose.yaml](docker-compose.yaml) 是同一套东西的 compose 写法（一个命名卷 `pipevine-data:/data`）。用 compose 部署就 `docker compose up -d`；换端口、加 `PIPEVINE_*` 都只改那个文件。想让配置回到出厂值：`docker compose down -v` 再 `up -d`，或在页面里点「加载默认配置」后保存。
 
 不用脚本时的等价两步：
 
@@ -83,10 +83,10 @@ docker build -t pipevine:latest .
 - 先有 `./pipevine`：`docker build` 只是把它和 `config.json` 打进 alpine，忘了编译会 COPY 失败。
 - 必须静态链接：`./run.sh build` 已带 `CGO_ENABLED=0`；手工 `go build` 时别漏，否则编出动态链接 glibc 的版本，进 alpine 会报 `no such file or directory`。
 - 给 arm64 机器打包就 `GOARCH=arm64` 编译，不需要 buildx。
-- 镜像里带**两份** `config.json`：`/app/config.json` 是出厂件（只读参考，`GET /admin/config/default` 与页面「加载默认配置」的来源），`/data/conf/config.json` 是运行件（`PIPEVINE_CONFIG` 指向它，网页保存写这里）。运行参数写死在镜像的 `ENV`（`PIPEVINE_LISTEN` / `PIPEVINE_CACHE_DIR` / `PIPEVINE_CONFIG` / `PIPEVINE_LOG_LEVEL`），不挂载也能直接用。想让配置固定在镜像里就只改仓库根那份再重新 build；要在线改就挂配置目录——**挂目录，不要挂单个文件**：bind mount 钉的是挂载那一刻的 inode，而编辑器、`sed -i`、`git checkout`、ansible 都是写临时文件再 `rename` 覆盖，之后容器里那个路径仍然是旧 inode 的旧内容，`stat` 正常、读得出数据、mtime 停住，看不出任何异常；网页保存本身也靠同目录 rename。这时 `docker kill -s HUP` 与 `POST /admin/config/reload` 也救不了——它们只是把那份旧内容重读一遍。挂目录时 rename 落在被钉住的目录 inode 里，容器立刻可见。
-- 缓存目录由镜像内 `PIPEVINE_CACHE_DIR=/data/cache` 给出（绝对路径），正好对应缓存卷；换目录用 `-e PIPEVINE_CACHE_DIR=...`，卷要同步挂到那个路径。
-- 容器内以 `pipevine` 用户运行，id 固定 `1000:1000`（`USER pipevine:pipevine` 写死在 Dockerfile，不给 `--build-arg`，要换只能改文件重新 build）。`/app`、`/data/cache`、`/data/conf` 已 chown 给它——前者要能写 `config.inuse.json`（热重载拒绝坏配置时留证据），`/data/cache` 是缓存卷，`/data/conf` 是网页保存配置的目标（写盘 = 同目录写临时文件再 rename，所以**目录**必须可写，只给文件写权限不够）。命名卷与匿名卷继承镜像里这份属主，bind mount 则只看宿主目录本身：目录不是 1000:1000 可写时，进程在创建缓存分区那一步就退出（`create cache dir /data/cache/pip/pypi: permission denied`），不会带着写不了的目录对外服务。
-- 换运行参数一律 `-e PIPEVINE_*`（改这些值要重启容器）；换配置文件位置用 `-e PIPEVINE_CONFIG=/data/other/config.json` 配合 `-v /data/other`（改了同样要重启，热重载重读的是这个路径的内容）；同名 flag 仍可作为一次性覆盖追加在镜像名之后（`ENTRYPOINT` 无 `CMD`，如 `pipevine:latest -listen :6181`）。回源要走宿主机代理时改 `config.json` 的 `proxy` 为 `http://host.docker.internal:7897`（Linux 下把 `host.docker.internal` 换成宿主机网桥地址，或加 `--network host`）——在页面「设置」里改完保存即可，不用重启容器。
+- 镜像里带**两份** `config.json`：`/app/config.json` 是出厂件（只读参考，`GET /admin/config/default` 与页面「加载默认配置」的来源），`/data/conf/config.json` 是运行件（`PIPEVINE_CONFIG` 指向它，网页保存写这里）。运行参数写死在镜像的 `ENV`（`PIPEVINE_LISTEN` / `PIPEVINE_CACHE_DIR` / `PIPEVINE_CONFIG` / `PIPEVINE_LOG_LEVEL`），不挂载也能直接用。想让配置固定在镜像里就只改仓库根那份再重新 build；要在线改就挂目录——**挂目录（`-v pipevine-data:/data` 或宿主目录），不要把 `config.json` 单独 bind 成文件**：bind mount 钉的是挂载那一刻的 inode，而编辑器、`sed -i`、`git checkout`、ansible 都是写临时文件再 `rename` 覆盖，之后容器里那个路径仍然是旧 inode 的旧内容，`stat` 正常、读得出数据、mtime 停住，看不出任何异常；网页保存本身也靠同目录 rename。这时 `docker kill -s HUP` 与 `POST /admin/config/reload` 也救不了——它们只是把那份旧内容重读一遍。挂目录时 rename 落在被钉住的目录 inode 里，容器立刻可见。
+- 缓存目录由镜像内 `PIPEVINE_CACHE_DIR=/data/cache` 给出（绝对路径），正好是数据卷 `/data` 里的 `cache/`；换目录用 `-e PIPEVINE_CACHE_DIR=...`，卷要挂到能盖住那个路径的目录（默认挂 `/data`，`cache/` 与 `conf/` 一起盖住）。
+- 容器内以 `pipevine` 用户运行，id 固定 `1000:1000`（`USER pipevine:pipevine` 写死在 Dockerfile，不给 `--build-arg`，要换只能改文件重新 build）。`/app`、`/data` 连同 `/data/cache`、`/data/conf` 已 chown 给它——前者要能写 `config.inuse.json`（热重载拒绝坏配置时留证据），`/data/cache` 是缓存目录，`/data/conf` 是网页保存配置的目标（写盘 = 同目录写临时文件再 rename，所以**目录**必须可写，只给文件写权限不够）。命名卷与匿名卷继承镜像里这份属主，bind mount 则只看宿主目录本身：目录不是 1000:1000 可写时，进程在创建缓存分区那一步就退出（`create cache dir /data/cache/pip/pypi: permission denied`），不会带着写不了的目录对外服务。
+- 换运行参数一律 `-e PIPEVINE_*`（改这些值要重启容器）；换配置文件位置用 `-e PIPEVINE_CONFIG=/data/other/config.json`（路径留在 `/data` 下就已被数据卷盖住，不用再补 `-v`；改了同样要重启，热重载重读的是这个路径的内容）；同名 flag 仍可作为一次性覆盖追加在镜像名之后（`ENTRYPOINT` 无 `CMD`，如 `pipevine:latest -listen :6181`）。回源要走宿主机代理时改 `config.json` 的 `proxy` 为 `http://host.docker.internal:7897`（Linux 下把 `host.docker.internal` 换成宿主机网桥地址，或加 `--network host`）——在页面「设置」里改完保存即可，不用重启容器。
 - 日志走 stdout（json-file 限 20MB × 3），`docker logs -f pipevine` 查看；管道/文件输出不带颜色，只有 `docker run -it` 直连终端时 WARN 黄 / ERROR 红。
 - 镜像内定义 HEALTHCHECK（wget 打 `127.0.0.1:6181/` 监控页，30s 一次），`docker ps` 能看到 healthy；改了 `PIPEVINE_LISTEN` 端口要同步改它。
 - 镜像只装 `ca-certificates`，没有 tzdata：容器内日志时间戳是 UTC，要北京时间就自己加 `TZ` 并装 `tzdata`。
