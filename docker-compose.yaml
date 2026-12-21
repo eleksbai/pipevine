@@ -9,7 +9,7 @@
 
 services:
   pipevine:
-    image: pipevine:latest
+    image: eleksbai/pipevine:latest
     container_name: pipevine
     # 崩溃与宿主重启后自动拉起，手动 stop 的不再起
     restart: unless-stopped
