@@ -6,7 +6,9 @@
 //	<cache-root>/<协议>/<别名>/<缓存键>.pvmeta      对象元数据（JSON）
 //	<cache-root>/<协议>/<别名>/_tmp/                下载中的临时文件
 //
-// 下载先写 _tmp，完成后 rename 到目标位置（原子可见），启动时清理残留。
+// 下载先写 _tmp，确认拿到完整对象后才 rename 到目标位置（原子可见）；
+// 算不出完整性的响应不 rename，删掉临时文件并按失败处理。
+// 崩溃留下的 _tmp 与 .pvmeta.tmp 残留由启动清理与周期回收兜底。
 package cache
 
 import (
@@ -27,6 +29,17 @@ import (
 
 // MetaSuffix 是元数据旁文件的固定后缀。
 const MetaSuffix = ".pvmeta"
+
+// tempDirName 是每个别名缓存区里放下载中临时文件的目录名。
+const tempDirName = "_tmp"
+
+// mapDirName 是 pip 「文件名 → 上游 URL」登记表所在的子目录，不是可下载对象。
+const mapDirName = "_maps"
+
+// tempStaleAfter 是临时文件允许静止多久后被回收。活着的下载每写 32KiB 就推进一次
+// mtime，静止超过这个时长只能是从前那次没跑完留下的（进程被 kill、掉电）。
+// 它必须远大于回源空闲超时（默认 60s），否则慢速大对象会被自己删掉。
+const tempStaleAfter = time.Hour
 
 // Meta 描述一个缓存对象。
 type Meta struct {
@@ -76,32 +89,39 @@ func Open(root string, log *slog.Logger) (*Store, error) {
 	return s, nil
 }
 
-// purgeTemp 清理启动前未完成的下载残留。
+// purgeTemp 清理上次没跑完的下载残留：`_tmp/` 下的临时文件，以及对象目录里
+// 半写的 `.pvmeta.tmp`（SaveMeta 也是「写临时 + rename」，被 kill 就会落下）。
 func (s *Store) purgeTemp(root string) {
 	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if !d.IsDir() {
-			return nil
-		}
-		if d.Name() != "_tmp" {
-			return nil
-		}
-		entries, rerr := os.ReadDir(path)
-		if rerr != nil {
-			return nil
-		}
-		for _, e := range entries {
-			p := filepath.Join(path, e.Name())
-			if rmErr := os.RemoveAll(p); rmErr == nil && s.log != nil {
-				s.log.Info(fmt.Sprintf("removed leftover temp file %s", p))
+		if d.IsDir() {
+			if d.Name() != tempDirName {
+				return nil
 			}
+			entries, rerr := os.ReadDir(path)
+			if rerr != nil {
+				return nil
+			}
+			for _, e := range entries {
+				s.drop(filepath.Join(path, e.Name()))
+			}
+			return filepath.SkipDir
 		}
-		return filepath.SkipDir
+		if strings.HasSuffix(d.Name(), MetaSuffix+".tmp") {
+			s.drop(path)
+		}
+		return nil
 	})
 	if err != nil && s.log != nil {
 		s.log.Warn("clean temp dir failed", "err", err)
+	}
+}
+
+func (s *Store) drop(path string) {
+	if rmErr := os.RemoveAll(path); rmErr == nil && s.log != nil {
+		s.log.Info(fmt.Sprintf("removed leftover temp file %s", path))
 	}
 }
 
@@ -116,7 +136,7 @@ func (s *Store) Alias(proto, id string, quota int64) (*Alias, error) {
 	}
 
 	dir := filepath.Join(s.root, proto, id)
-	for _, sub := range []string{"", "_tmp"} {
+	for _, sub := range []string{"", tempDirName} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
 			return nil, fmt.Errorf("create cache dir %s: %w", dir, err)
 		}
@@ -231,7 +251,7 @@ func (a *Alias) buildIndex() (int64, error) {
 			return err
 		}
 		if d.IsDir() {
-			if path != a.dir && (d.Name() == "_tmp" || d.Name() == "_maps") {
+			if path != a.dir && (d.Name() == tempDirName || d.Name() == mapDirName) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -420,8 +440,10 @@ func (a *Alias) Open(key string) (*os.File, *Meta, error) {
 		return nil, nil, err
 	}
 	m, err := a.LoadMeta(key)
-	if err != nil {
-		// 元数据损坏时以文件本身为准。
+	if err != nil || m == nil {
+		// 元数据读不出来（损坏）或根没有（旁文件丢失、手工投放）：以文件本身的
+		// 物理事实为准，不返回 nil——调用方要拿它读 Upstream / Size。
+		// 来源与 ETag 无从推定，就空着：宁可日志里少一个源站，不要报错误的一个。
 		info, statErr := f.Stat()
 		if statErr != nil {
 			f.Close()
@@ -480,10 +502,11 @@ func (a *Alias) TempFile(key string) (*os.File, string, error) {
 	if err := ValidKey(key); err != nil {
 		return nil, "", err
 	}
-	if err := os.MkdirAll(filepath.Join(a.dir, "_tmp"), 0o755); err != nil {
+	tmp := filepath.Join(a.dir, tempDirName)
+	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		return nil, "", err
 	}
-	f, err := os.CreateTemp(filepath.Join(a.dir, "_tmp"), "dl-*")
+	f, err := os.CreateTemp(tmp, "dl-*")
 	if err != nil {
 		return nil, "", err
 	}
@@ -569,7 +592,7 @@ func (a *Alias) trimLocked() {
 		if strings.HasSuffix(path, MetaSuffix) || strings.HasSuffix(path, MetaSuffix+".tmp") {
 			return nil
 		}
-		if strings.Contains(path, string(os.PathSeparator)+"_tmp"+string(os.PathSeparator)) {
+		if strings.Contains(path, string(os.PathSeparator)+tempDirName+string(os.PathSeparator)) {
 			return nil
 		}
 		info, ierr := d.Info()
@@ -620,7 +643,33 @@ func (a *Alias) trimLocked() {
 	}
 }
 
-// StartTrimmer 周期性地检查配额（长时间只有命中的场景也需收口）。
+// sweepTemp 回收崩溃残留的临时文件：只扫 `_tmp/` 一层（对象目录里的 `.pvmeta.tmp`
+// 要靠启动那次 purgeTemp，它们只几百字节，不值得为它每几分钟 walk 全库）。
+// 判据是 mtime 静止超过 tempStaleAfter：还在写的文件 mtime 一直在动，不会误删。
+func (a *Alias) sweepTemp() {
+	entries, err := os.ReadDir(filepath.Join(a.dir, tempDirName))
+	if os.IsNotExist(err) {
+		return
+	}
+	if err != nil && a.log != nil {
+		a.log.Warn("read temp dir failed", "dir", filepath.Join(a.dir, tempDirName), "err", err)
+		return
+	}
+	now := time.Now()
+	for _, e := range entries {
+		info, ierr := e.Info()
+		if ierr != nil || now.Sub(info.ModTime()) < tempStaleAfter {
+			continue
+		}
+		p := filepath.Join(a.dir, tempDirName, e.Name())
+		if rmErr := os.RemoveAll(p); rmErr == nil && a.log != nil {
+			a.log.Info(fmt.Sprintf("reclaimed stale temp file %s (%s untouched)", p, now.Sub(info.ModTime()).Round(time.Minute)))
+		}
+	}
+}
+
+// StartTrimmer 周期性收口缓存区：回收残留临时文件，并在超出配额时淘汰
+// （长时间只有命中的场景也需收口）。临时文件与配额无关，没配配额时照样要回收。
 // 幂等：热重载会反复调用它，只有第一次真正启动协程。
 func (a *Alias) StartTrimmer(every time.Duration, stop <-chan struct{}) {
 	a.trimOnce.Do(func() {
@@ -632,6 +681,7 @@ func (a *Alias) StartTrimmer(every time.Duration, stop <-chan struct{}) {
 				case <-stop:
 					return
 				case <-t.C:
+					a.sweepTemp()
 					if q := a.Quota(); q > 0 && a.Used() > q {
 						a.trimMu.Lock()
 						a.lastTrim = time.Now()

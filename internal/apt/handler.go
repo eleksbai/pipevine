@@ -235,6 +235,7 @@ func (h *Handler) upstreamHint() string {
 }
 
 // sendDownload 把下载通道的数据边到达边写给客户端。
+// 正文读到一半失败时掐断连接：已经按 200 发出去的头不能盖住「这份文件只有一半」。
 func (h *Handler) sendDownload(w http.ResponseWriter, d *fetch.Download, a *httpx.Access) {
 	ctype := d.ContentType()
 	if ctype == "" {
@@ -249,6 +250,7 @@ func (h *Handler) sendDownload(w http.ResponseWriter, d *fetch.Download, a *http
 	if err := d.CopyTo(w, func() { httpx.Flush(w) }); err != nil {
 		h.log.Warn("apt stream interrupted", "mount", h.mount.ID, "err", err)
 		a.Fail(err)
+		httpx.Abort()
 	}
 }
 
@@ -321,6 +323,8 @@ func (h *Handler) passthrough(w http.ResponseWriter, r *http.Request, rel string
 		if rerr != nil {
 			if !errors.Is(rerr, io.EOF) {
 				h.log.Warn("apt passthrough interrupted", "mount", h.mount.ID, "path", rel, "err", rerr)
+				a.Fail(rerr)
+				httpx.Abort()
 			}
 			return
 		}

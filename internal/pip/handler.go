@@ -102,7 +102,7 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string,
 		base := h.mountBase(meta.Upstream)
 		a.Hit(meta.Upstream, meta.Size)
 		w.Header().Set("X-Pipevine-Cache", "hit")
-		h.streamRewritten(w, f, base, rel, nil)
+		h.streamRewritten(w, a, f, base, rel, nil)
 		return
 	}
 
@@ -153,7 +153,7 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string,
 				a.Hit(meta.Upstream, meta.Size)
 				a.UpstreamResponse(se.Code)
 				w.Header().Set("X-Pipevine-Cache", "hit")
-				h.streamRewritten(w, f, h.mountBase(meta.Upstream), rel, nil)
+				h.streamRewritten(w, a, f, h.mountBase(meta.Upstream), rel, nil)
 				return
 			}
 			a.UpstreamResponse(se.Code)
@@ -171,7 +171,7 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string,
 			a.SetSource(meta.Upstream)
 			a.Stale()
 			w.Header().Set("X-Pipevine-Cache", "stale")
-			h.streamRewritten(w, f, h.mountBase(meta.Upstream), rel, nil)
+			h.streamRewritten(w, a, f, h.mountBase(meta.Upstream), rel, nil)
 			return
 		}
 		a.Fail(err)
@@ -185,7 +185,7 @@ func (h *Handler) serveIndex(w http.ResponseWriter, r *http.Request, rel string,
 	a.SetSource(d.Meta().Upstream)
 	a.UpstreamResponse(http.StatusOK)
 	w.Header().Set("X-Pipevine-Cache", "miss")
-	h.streamRewritten(w, d.Reader(), base, rel, entries)
+	h.streamRewritten(w, a, d.Reader(), base, rel, entries)
 	a.UpstreamBytes(d.Meta().Size)
 
 	if len(entries) > 0 {
@@ -251,7 +251,9 @@ func (h *Handler) proxyHead(w http.ResponseWriter, r *http.Request, rel string, 
 // streamRewritten 逐行改写索引页并流式发送，同时登记文件映射。
 //
 // 逐行处理而非整体缓冲：PyPI 根索引有数十 MB，低配设备上不应整页进内存。
-func (h *Handler) streamRewritten(w http.ResponseWriter, src io.Reader, base *url.URL, rel string, entries map[string]string) {
+// 读到一半失败时掐断连接：一张不完整的页不能披着 200 发出去，否则客户端
+// 看到的是「这个包就是没有这些版本」，重试也拿不到正确答案。
+func (h *Handler) streamRewritten(w http.ResponseWriter, a *httpx.Access, src io.Reader, base *url.URL, rel string, entries map[string]string) {
 	doc, err := indexURL(base, rel)
 	if err != nil {
 		http.Error(w, "invalid index page URL", http.StatusBadGateway)
@@ -275,6 +277,8 @@ func (h *Handler) streamRewritten(w http.ResponseWriter, src io.Reader, base *ur
 		if rerr != nil {
 			if !errors.Is(rerr, io.EOF) {
 				h.log.Warn("index stream interrupted", "mount", h.mount.ID, "err", rerr)
+				a.Fail(rerr)
+				httpx.Abort()
 			}
 			return
 		}
@@ -447,6 +451,7 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, key string, 
 	if err := d.CopyTo(w, func() { httpx.Flush(w) }); err != nil {
 		h.log.Warn("file stream interrupted", "mount", h.mount.ID, "key", key, "err", err)
 		a.Fail(err)
+		httpx.Abort()
 	}
 	a.UpstreamBytes(d.Meta().Size)
 }

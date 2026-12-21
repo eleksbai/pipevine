@@ -137,3 +137,36 @@ func TestIndexTracksCommitTouchDelete(t *testing.T) {
 		t.Error("Delete 移除条目后结构版本号未变化")
 	}
 }
+
+// TestOpenWithoutMeta 覆盖旁文件缺失：磁盘上有对象却没有 `.pvmeta`（写元数据时
+// 失败、掉电、手工投放）时，Open 必须给出一份按文件本身填的元数据而不是 nil，
+// 否则调用方读 Upstream / Size 直接 panic，这个键的每次命中都会炸。
+func TestOpenWithoutMeta(t *testing.T) {
+	store, err := Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alias, err := store.Alias("apt", "fake", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(t, alias.Dir(), "pool/pkg_1.0_amd64.deb", "deb-bytes", time.Now())
+
+	f, meta, err := alias.Open("pool/pkg_1.0_amd64.deb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f == nil || meta == nil {
+		t.Fatalf("f = %v, meta = %v，期望两者都非空", f, meta)
+	}
+	defer f.Close()
+	if meta.Size != int64(len("deb-bytes")) {
+		t.Errorf("size = %d，期望按文件真实长度 %d", meta.Size, len("deb-bytes"))
+	}
+	if meta.Upstream != "" {
+		t.Errorf("来源无从推定时不应编造 upstream，得到 %q", meta.Upstream)
+	}
+	if !meta.Mutable {
+		t.Error("缺元数据时应当成可变对象，让新鲜度复核有机会补上真实来源")
+	}
+}

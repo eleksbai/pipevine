@@ -4,6 +4,8 @@
 //   - 下载先写临时文件，同时通过 ReadAt 扇出给所有读者：慢读者自己按偏移读，
 //     不复制数据、不阻塞快读者
 //   - 响应头一到就通知调用方，客户端不必等整个对象落盘
+//   - 只有能自证完整的响应才 rename 进缓存（见 bodyComplete）：缓存键按「写完即不可变」
+//     命中，一条半截字节一旦落盘就再也没有回源机会
 package fetch
 
 import (
@@ -13,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -218,6 +221,11 @@ func (d *Download) run(mapKey string, src Source) {
 	}
 
 	if err == nil {
+		if verr := bodyComplete(resp, written); verr != nil {
+			err = verr
+		}
+	}
+	if err == nil {
 		if cerr := d.alias.Commit(d.key, d.tmpPath, d.meta); cerr != nil {
 			err = fmt.Errorf("local write failed: %w", cerr)
 		}
@@ -246,6 +254,35 @@ func (d *Download) run(mapKey string, src Source) {
 	if refs == 0 {
 		d.file.Close()
 	}
+}
+
+// chunkedFramed 报告上游是否用 chunked 编码发送正文（Go 把它记在 TransferEncoding 里，
+// 同时把 ContentLength 置为 -1）。
+func chunkedFramed(resp *http.Response) bool {
+	for _, te := range resp.TransferEncoding {
+		if strings.EqualFold(te, "chunked") {
+			return true
+		}
+	}
+	return false
+}
+
+// bodyComplete 判断「读到 EOF」是否等价于「拿到了完整对象」。只有两种定界方式做得到这个
+// 承诺：声明了 Content-Length 且字节数对得上，或 chunked 编码自带终止块。
+//
+// 两者都没有时（HTTP/1.0 靠关连接定界、HTTP/2 上无 content-length 的流，以及中间代理
+// 把异常重新包装成「正常结束」），EOF 之外没有任何证据能区分完整与截断。传输层会在
+// 长度对不上时报 unexpected EOF，但那条保护不覆盖无长度响应，所以必须在这里补上：
+// 宁可如实失败让客户端重试，也不能把半截对象当成完整缓存 —— 缓存键是不可变的，
+// 命中后永不再回源，脏一份就一直发给所有人。
+func bodyComplete(resp *http.Response, written int64) error {
+	switch {
+	case resp.ContentLength >= 0 && written != resp.ContentLength:
+		return fmt.Errorf("upstream body truncated: got %d of %d bytes", written, resp.ContentLength)
+	case resp.ContentLength < 0 && !chunkedFramed(resp):
+		return fmt.Errorf("upstream body has no end marker: %d bytes with neither Content-Length nor chunked framing", written)
+	}
+	return nil
 }
 
 // finishEarly 在拿到可用响应前就失败：唤醒等待者。
